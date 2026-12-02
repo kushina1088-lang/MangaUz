@@ -4,15 +4,17 @@ import io
 import json
 import os
 import re
+import threading
 import time
 import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-import fitz  # PyMuPDF
 import requests
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfReader
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -42,11 +44,12 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 if not BOT_TOKEN:
-    raise RuntimeError("XATO: .env faylida BOT_TOKEN topilmadi!")
+    raise RuntimeError("XATO: BOT_TOKEN topilmadi!")
 if not GEMINI_API_KEY:
-    raise RuntimeError("XATO: .env faylida GEMINI_API_KEY topilmadi!")
+    raise RuntimeError("XATO: GEMINI_API_KEY topilmadi!")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
+
 MANGADEX_API = "https://api.mangadex.org"
 HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.0 (Turbo 10s UZ Translator & HQ Search)"}
 
@@ -171,7 +174,6 @@ def _build_pdf_chunks(images: list[Image.Image], base_name: str, max_bytes: int 
 
 
 def _compress_for_fast_ai(raw_bytes: bytes) -> tuple[bytes, str]:
-    """AI ga yuborishdan oldin rasmni yengillashtiradi — tarjima 3 barobar tezlashadi."""
     try:
         im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         w, h = im.size
@@ -186,9 +188,7 @@ def _compress_for_fast_ai(raw_bytes: bytes) -> tuple[bytes, str]:
 
 
 def _translate_single_page_sync(args: tuple[int, bytes, str]) -> tuple[int, str]:
-    page_num, img_bytes, _ = args
-    fast_bytes, fast_mime = _compress_for_fast_ai(img_bytes)
-
+    page_num, img_bytes, mime = args
     prompt = (
         f"Bu manga, koreys manhwasi, xitoy manhuasi yoki komiksning {page_num}-sahifasi. "
         "Sahifadagi barcha dialoglar, fikr bulutlari, sarlavhalar va tovush effektlarini "
@@ -197,15 +197,19 @@ def _translate_single_page_sync(args: tuple[int, bytes, str]) -> tuple[int, str]
         "Matn bo‘lmasa: 'Matn yo‘q (rasmli sahifa).' deb yoz."
     )
 
+    if mime == "text/plain":
+        raw_text = img_bytes.decode("utf-8", errors="ignore").strip()
+        contents = [f"Quyidagi sahifa matnini tabiiy o‘zbek tiliga tarjima qil:\n\n{raw_text}"]
+    else:
+        fast_bytes, fast_mime = _compress_for_fast_ai(img_bytes)
+        contents = [types.Part.from_bytes(data=fast_bytes, mime_type=fast_mime), prompt]
+
     last_err = ""
     for attempt in range(4):
         try:
             response = ai_client.models.generate_content(
                 model="gemini-2.5-flash",
-                contents=[
-                    types.Part.from_bytes(data=fast_bytes, mime_type=fast_mime),
-                    prompt,
-                ],
+                contents=contents,
                 config=types.GenerateContentConfig(
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
                     temperature=0.3,
@@ -219,11 +223,12 @@ def _translate_single_page_sync(args: tuple[int, bytes, str]) -> tuple[int, str]
                 time.sleep(3 * (attempt + 1))
                 continue
             time.sleep(1)
-
     return page_num, f"Sahifani o‘qishda xatolik: {last_err[:100]}"
 
 
 def _split_tall_webtoon_if_needed(raw_bytes: bytes, mime: str) -> list[tuple[bytes, str]]:
+    if mime == "text/plain":
+        return [(raw_bytes, mime)]
     try:
         im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         w, h = im.size
@@ -251,11 +256,17 @@ def _extract_pages_sync(file_bytes: bytes, filename: str) -> list[tuple[bytes, s
     raw_pages: list[tuple[bytes, str]] = []
 
     if name_low.endswith(".pdf") or file_bytes[:4] == b"%PDF":
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        for page in doc:
-            pix = page.get_pixmap(dpi=125)
-            raw_pages.append((pix.tobytes("jpeg", jpg_quality=82), "image/jpeg"))
-        doc.close()
+        reader = PdfReader(io.BytesIO(file_bytes))
+        for page in reader.pages:
+            page_images = list(page.images)
+            if page_images:
+                # Sahifadagi eng katta rasmni olamiz
+                biggest = max(page_images, key=lambda im_file: len(im_file.data))
+                raw_pages.append((biggest.data, "image/jpeg"))
+            else:
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    raw_pages.append((txt.encode("utf-8"), "text/plain"))
     elif name_low.endswith((".zip", ".cbz")) or file_bytes[:2] == b"PK":
         with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
             names = sorted(
@@ -311,8 +322,7 @@ def _translate_titles_to_uz_sync(titles: list[str]) -> list[str]:
         return []
     prompt = (
         "Quyidagi manga/manhwa/komiks nomlarini tabiiy o‘zbek tiliga o‘gir. "
-        "Faqat har birini yangi qatorda, tartib raqamisiz yoz:\n"
-        + "\n".join(titles)
+        "Faqat har birini yangi qatorda, tartib raqamisiz yoz:\n" + "\n".join(titles)
     )
     try:
         resp = ai_client.models.generate_content(
@@ -358,7 +368,12 @@ def _smart_search_titles_sync(user_query: str) -> list[dict]:
                 titles = attrs.get("title", {})
                 alt_titles = attrs.get("altTitles", [])
 
-                en_name = titles.get("en") or titles.get("ja-ro") or titles.get("ko-ro") or next(iter(titles.values()), "Nomsiz")
+                en_name = (
+                    titles.get("en")
+                    or titles.get("ja-ro")
+                    or titles.get("ko-ro")
+                    or next(iter(titles.values()), "Nomsiz")
+                )
                 ru_name = titles.get("ru") or ""
                 if not ru_name:
                     for alt in alt_titles:
@@ -388,23 +403,24 @@ def _smart_search_titles_sync(user_query: str) -> list[dict]:
                 except Exception:
                     pass
 
-                raw_items.append({
-                    "full_id": mid,
-                    "en_title": en_name,
-                    "ru_title": ru_name,
-                    "kind": kind,
-                    "langs": langs,
-                    "chap_count": chap_count,
-                })
+                raw_items.append(
+                    {
+                        "full_id": mid,
+                        "en_title": en_name,
+                        "ru_title": ru_name,
+                        "kind": kind,
+                        "langs": langs,
+                        "chap_count": chap_count,
+                    }
+                )
         except Exception:
             continue
 
     raw_items.sort(key=lambda x: x["chap_count"], reverse=True)
     top_items = raw_items[:8]
-
     uz_names = _translate_titles_to_uz_sync([it["en_title"] for it in top_items])
-    final_results: list[dict] = []
 
+    final_results: list[dict] = []
     for it, uz_name in zip(top_items, uz_names):
         short_id = it["full_id"][:12]
         info = {
@@ -418,7 +434,6 @@ def _smart_search_titles_sync(user_query: str) -> list[dict]:
         }
         MANGA_CACHE[short_id] = info
         final_results.append({"short_id": short_id, **info})
-
     return final_results
 
 
@@ -438,6 +453,7 @@ def _get_chapters_sync(full_manga_id: str, mg_info: dict, offset: int = 0) -> tu
     resp.raise_for_status()
     payload = resp.json()
     total = payload.get("total", 0)
+
     chapters = []
     for ch in payload.get("data", []):
         attrs = ch.get("attributes", {})
@@ -448,6 +464,7 @@ def _get_chapters_sync(full_manga_id: str, mg_info: dict, offset: int = 0) -> tu
         pages_cnt = attrs.get("pages") or 0
         ch_title = attrs.get("title") or ""
         label = f"{chap_num}-bob [{lang}] ({pages_cnt} varoq) {ch_title}".strip()
+
         short_ch = ch["id"][:12]
         CHAPTER_CACHE[short_ch] = {
             "full_id": ch["id"],
@@ -483,7 +500,7 @@ def _download_chapter_hq_chunks_sync(ch_info: dict) -> tuple[list[tuple[bytes, s
         r.raise_for_status()
         return Image.open(io.BytesIO(r.content)).convert("RGB")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         imgs = list(pool.map(_fetch_img, files))
 
     clean_title = _safe_filename(ch_info["uz_title"])
@@ -518,7 +535,6 @@ async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         lines = ["📚 **Topilgan eng sifatli natijalar:**\n"]
         buttons = []
-
         for idx, it in enumerate(items, start=1):
             langs_str = ", ".join(it["langs"][:6]) if it["langs"] else "Noma'lum"
             orig_display = it["ru_title"] if it["ru_title"] else it["en_title"]
@@ -567,7 +583,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 [InlineKeyboardButton(f"📥 {ch['label']}", callback_data=f"ch:{ch['short_id']}")]
                 for ch in chapters
             ]
-
             nav_row = []
             if offset >= 10:
                 nav_row.append(InlineKeyboardButton("⬅️ Oldingi", callback_data=f"mg:{short_mg_id}:{offset - 10}"))
@@ -621,7 +636,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 def _translate_turbo_sync(pages: list[tuple[bytes, str]]) -> list[str]:
     tasks = [(idx, p_bytes, p_mime) for idx, (p_bytes, p_mime) in enumerate(pages, start=1)]
     results_map: dict[int, str] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         for page_num, translated_text in pool.map(_translate_single_page_sync, tasks):
             results_map[page_num] = translated_text
     return [results_map[i] for i in range(1, len(pages) + 1)]
@@ -655,7 +670,6 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     status_msg = await msg.reply_text("⚡ Tezkor o‘zbekcha tarjima boshlandi...")
-
     try:
         pages = await asyncio.to_thread(_extract_pages_sync, file_bytes, filename)
         if not pages:
@@ -664,7 +678,6 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
         total = len(pages)
         translated_list = await asyncio.to_thread(_translate_turbo_sync, pages)
-
         rendered_images = [
             _render_translation_page(idx, total, txt)
             for idx, txt in enumerate(translated_list, start=1)
@@ -699,12 +712,29 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await status_msg.delete()
         except Exception:
             pass
-
     except Exception as e:
         await status_msg.edit_text(f"❌ Tarjima jarayonida xatolik yuz berdi: {e}")
 
 
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"MangaUz Bot is alive!")
+
+    def log_message(self, format, *args):
+        return
+
+
+def _start_health_server() -> None:
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
 def main() -> None:
+    _start_health_server()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CallbackQueryHandler(handle_callback))
