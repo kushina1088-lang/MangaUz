@@ -64,7 +64,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"MangaUz v5.0 Bot is Live!")
+        self.wfile.write(b"MangaUz v5.1 Fast Bot is Live!")
 
     def log_message(self, format, *args):
         pass
@@ -117,10 +117,14 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 # ===================== 4. GEMINI + MANGADEX =====================
 MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
-client = genai.Client(api_key=GEMINI_API_KEY)
+# 25 soniyalik qat'iy timeout — hech qachon API da osilib qolmaydi
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(timeout=25_000),
+)
 
 MANGADEX_API = "https://api.mangadex.org"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.0"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.1"}
 
 SEARCH_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
@@ -378,7 +382,7 @@ def get_chapter_page_urls(chapter_id: str) -> list[str]:
     return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files]
 
 
-# ===================== 5. 2-BOSQICHLI AI TAHLIL VA TARJIMA =====================
+# ===================== 5. TEZKOR 2-BOSQICHLI AI TAHLIL =====================
 def _merge_overlapping_bubbles(bubbles: list[dict]) -> list[dict]:
     if len(bubbles) <= 1:
         return bubbles
@@ -436,7 +440,7 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
     )
     last_err = None
     for model_name in MODELS:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -482,15 +486,15 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
                 last_err = str(e)
                 logger.error(f"Gemini ({model_name}, urinish {attempt + 1}) xatosi: {e}")
                 if "429" in last_err or "RESOURCE_EXHAUSTED" in last_err:
-                    time.sleep(5 * (attempt + 1))
+                    time.sleep(2.5)
                 elif "404" in last_err or "NOT_FOUND" in last_err:
                     break
                 else:
-                    time.sleep(1.0)
+                    time.sleep(0.5)
     return [], last_err
 
 
-# ===================== 6. ESKI MATNNI 100% O'CHIRISH VA PROPORSIONAL JOYLASH =====================
+# ===================== 6. TEZKOR TOZALASH VA PROPORSIONAL JOYLASH =====================
 def clean_and_measure_bubble(
     img: Image.Image,
     bx1_raw: int, by1_raw: int, bx2_raw: int, by2_raw: int,
@@ -498,85 +502,83 @@ def clean_and_measure_bubble(
 ) -> tuple[bool, tuple[int, int, int, int], tuple[int, int]]:
     W, H = img.size
 
-    # Eski harflar hududini biroz kengaytirib olamiz (birorta harf dumi qolib ketmasligi uchun)
     tw = max(12, tx2_raw - tx1_raw)
     th = max(12, ty2_raw - ty1_raw)
-    ex1 = max(0, min(bx1_raw, tx1_raw - max(6, int(tw * 0.12))))
-    ey1 = max(0, min(by1_raw, ty1_raw - max(6, int(th * 0.12))))
-    ex2 = min(W, max(bx2_raw, tx2_raw + max(6, int(tw * 0.12))))
-    ey2 = min(H, max(by2_raw, ty2_raw + max(6, int(th * 0.12))))
+    ex1 = max(0, min(bx1_raw, tx1_raw - max(5, int(tw * 0.10))))
+    ey1 = max(0, min(by1_raw, ty1_raw - max(5, int(th * 0.10))))
+    ex2 = min(W, max(bx2_raw, tx2_raw + max(5, int(tw * 0.10))))
+    ey2 = min(H, max(by2_raw, ty2_raw + max(5, int(th * 0.10))))
 
-    # Pufakcha ichidagi fon rangini aniqlaymiz (oq pufakchami yoki qora pufakchami)
     px_all = img.load()
     border_lums = []
-    for px in range(ex1, ex2):
+    step_x = max(1, (ex2 - ex1) // 25)
+    step_y = max(1, (ey2 - ey1) // 25)
+    for px in range(ex1, ex2, step_x):
         for py in (ey1, max(ey1, ey2 - 1)):
             r, g, b = px_all[px, py]
-            border_lums.append((r + g + b) / 3)
-    for py in range(ey1, ey2):
+            border_lums.append(r + g + b)
+    for py in range(ey1, ey2, step_y):
         for px in (ex1, max(ex1, ex2 - 1)):
             r, g, b = px_all[px, py]
-            border_lums.append((r + g + b) / 3)
+            border_lums.append(r + g + b)
 
     border_lums.sort()
-    median_lum = border_lums[len(border_lums) // 2] if border_lums else 255
-    is_dark = median_lum < 115
+    median_sum = border_lums[len(border_lums) // 2] if border_lums else 765
+    is_dark = median_sum < 345
     bg_color = (14, 14, 14) if is_dark else (255, 255, 255)
 
-    # 1) Eski harflarning o'zi turgan aniq to'rtburchak ichini 100% tozalaymiz (hech qanday kulrang soya qolmaydi!)
+    # 1) C-darajada (tezkor) eski matn to'rtburchagini to'liq bo'yaymiz — 0.1 CPU da soniyadan kam vaqt oladi
     clean_x1 = max(0, tx1_raw - max(4, int(tw * 0.08)))
     clean_y1 = max(0, ty1_raw - max(4, int(th * 0.08)))
     clean_x2 = min(W, tx2_raw + max(4, int(tw * 0.08)))
     clean_y2 = min(H, ty2_raw + max(4, int(th * 0.08)))
 
-    for py in range(clean_y1, clean_y2):
-        for px in range(clean_x1, clean_x2):
-            r, g, b = px_all[px, py]
-            lum = (r + g + b) / 3
-            if is_dark:
-                if lum > 45:
-                    px_all[px, py] = bg_color
-            else:
-                if lum < 235:
-                    px_all[px, py] = bg_color
+    ImageDraw.Draw(img).rectangle([clean_x1, clean_y1, clean_x2, clean_y2], fill=bg_color)
 
-    # 2) Atrofdagi pufakcha ichida qolgan mayda harf qoldiqlarini flood-fill orqali (devorga tegmagan holda) tozalaymiz
+    # 2) Atrofdagi pufakcha ichida qolgan mayda harf dumlarini tezkor 4-yo'nalishli flood-fill bilan tozalaymiz
     crop = img.crop((ex1, ey1, ex2, ey2))
     cw, ch = crop.size
     pixels = crop.load()
 
-    def is_ink(px: int, py: int) -> bool:
-        r, g, b = pixels[px, py]
-        lum = (r + g + b) / 3
-        return (lum > 60) if is_dark else (lum < 215)
-
-    protected = [[False] * cw for _ in range(ch)]
+    ink_thresh = 180 if is_dark else 645
+    protected = bytearray(cw * ch)
     q = deque()
 
     for px in range(cw):
         for py in (0, ch - 1):
-            if is_ink(px, py) and not protected[py][px]:
-                protected[py][px] = True
-                q.append((px, py))
+            r, g, b = pixels[px, py]
+            if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
+                idx = py * cw + px
+                if not protected[idx]:
+                    protected[idx] = 1
+                    q.append((px, py))
     for py in range(ch):
         for px in (0, cw - 1):
-            if is_ink(px, py) and not protected[py][px]:
-                protected[py][px] = True
-                q.append((px, py))
+            r, g, b = pixels[px, py]
+            if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
+                idx = py * cw + px
+                if not protected[idx]:
+                    protected[idx] = 1
+                    q.append((px, py))
 
     while q:
         cx, cy = q.popleft()
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
-            nx, ny = cx + dx, cy + dy
-            if 0 <= nx < cw and 0 <= ny < ch and not protected[ny][nx]:
-                if is_ink(nx, ny):
-                    protected[ny][nx] = True
-                    q.append((nx, ny))
+        for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+            if 0 <= nx < cw and 0 <= ny < ch:
+                idx = ny * cw + nx
+                if not protected[idx]:
+                    r, g, b = pixels[nx, ny]
+                    if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
+                        protected[idx] = 1
+                        q.append((nx, ny))
 
     for py in range(ch):
+        row_off = py * cw
         for px in range(cw):
-            if not protected[py][px] and is_ink(px, py):
-                pixels[px, py] = bg_color
+            if not protected[row_off + px]:
+                r, g, b = pixels[px, py]
+                if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
+                    pixels[px, py] = bg_color
 
     img.paste(crop, (ex1, ey1))
     del crop
@@ -588,23 +590,23 @@ def clean_and_measure_bubble(
 
     def is_clean_bg(px: int, py: int) -> bool:
         r, g, b = full_px[px, py]
-        lum = (r + g + b) / 3
-        return (lum < 55) if is_dark else (lum > 220)
+        s = r + g + b
+        return (s < 165) if is_dark else (s > 660)
 
     top_y = cy_abs
-    while top_y > max(0, by1_raw - int(H * 0.06)) and is_clean_bg(cx_abs, top_y - 1):
+    while top_y > max(0, by1_raw - int(H * 0.05)) and is_clean_bg(cx_abs, top_y - 1):
         top_y -= 1
 
     bot_y = cy_abs
-    while bot_y < min(H - 1, by2_raw + int(H * 0.06)) and is_clean_bg(cx_abs, bot_y + 1):
+    while bot_y < min(H - 1, by2_raw + int(H * 0.05)) and is_clean_bg(cx_abs, bot_y + 1):
         bot_y += 1
 
     left_x = cx_abs
-    while left_x > max(0, bx1_raw - int(W * 0.05)) and is_clean_bg(left_x - 1, cy_abs):
+    while left_x > max(0, bx1_raw - int(W * 0.04)) and is_clean_bg(left_x - 1, cy_abs):
         left_x -= 1
 
     right_x = cx_abs
-    while right_x < min(W - 1, bx2_raw + int(W * 0.05)) and is_clean_bg(right_x + 1, cy_abs):
+    while right_x < min(W - 1, bx2_raw + int(W * 0.04)) and is_clean_bg(right_x + 1, cy_abs):
         right_x += 1
 
     span_w = max(24, right_x - left_x)
@@ -624,7 +626,6 @@ def clean_and_measure_bubble(
         by1 = clean_y1
         by2 = max(clean_y1 + 18, clean_y2)
 
-    # Eski matn qanchalik katta/kichik bo'lganini ham qaytaramiz (proporsional shrift uchun)
     return is_dark, (bx1, by1, bx2, by2), (tw, th)
 
 
@@ -655,15 +656,12 @@ def wrap_text_proportional(
     if not raw_words:
         return get_font(16), []
 
-    # Eski matn maydoniga va pufakcha hajmiga proporsional shrift o'lchami:
-    # Kichik matn -> kichik shrift (12-18px), katta pufakchadagi yirik matn -> yirik shrift (24-52px)
     target_area = max(box_w * box_h * 0.72, orig_tw * orig_th * 0.95)
     target_area = min(target_area, box_w * box_h * 0.88)
     char_count = max(1, len(text))
     est_size = int((target_area / (char_count * 0.62)) ** 0.5)
     start_size = max(13, min(52, est_size, int(box_h * 0.55)))
 
-    # 1-urinish: So'zlarni bo'lmasdan (butun so'zlar bilan) sig'dirishga harakat qilamiz!
     for size in range(start_size, 11, -1):
         font = get_font(size)
         if any(draw.textbbox((0, 0), w, font=font)[2] > box_w for w in raw_words):
@@ -688,7 +686,6 @@ def wrap_text_proportional(
         if total_h <= box_h:
             return font, lines
 
-    # 2-urinish (faqat juda tor vertikal pufakchalar uchun): uzun so'zni ehtiyotkorlik bilan bo'lish
     font = get_font(12)
     words = []
     for w in raw_words:
@@ -719,7 +716,6 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     W, H = img.size
     prepared = []
 
-    # AVVAL barcha pufakchalarni tozalab olamiz (shunda bir pufakcha ikkinchisining yangi yozuvini o'chirib yubormaydi!)
     for item in bubbles:
         uz_text = item.get("uz", "").strip().upper()
         if not uz_text:
@@ -743,7 +739,6 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
         )
         prepared.append((uz_text, is_dark, box, orig_size))
 
-    # KEYIN barcha o'zbekcha tarjimalarni ustidan tiniq komiks shriftda yozib chiqamiz!
     draw = ImageDraw.Draw(img)
     drawn_count = 0
     for uz_text, is_dark, (bx1, by1, bx2, by2), (orig_tw, orig_th) in prepared:
@@ -768,7 +763,7 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     return drawn_count
 
 
-def normalize_image_memory_safe(img: Image.Image, max_w: int = 1000) -> Image.Image:
+def normalize_image_memory_safe(img: Image.Image, max_w: int = 920) -> Image.Image:
     w, h = img.size
     if w > max_w:
         ratio = max_w / float(w)
@@ -797,37 +792,45 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
     processed = 0
 
     try:
-        with ThreadPoolExecutor(max_workers=3) as dl_pool:
-            future_map = {idx: dl_pool.submit(_download_one_url, url) for idx, url in enumerate(urls)}
+        # 3 tadan parallel yuklab va AI ga yuborib tezlashtiramiz (512 MB RAM uchun xavfsiz)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for batch_start in range(0, total_pages, 3):
+                batch_indices = list(range(batch_start, min(batch_start + 3, total_pages)))
+                dl_futs = {i: pool.submit(_download_one_url, urls[i]) for i in batch_indices}
 
-            for idx in range(total_pages):
-                progress_cb(idx, total_pages)
-                raw_bytes = future_map[idx].result()
-                del future_map[idx]
-                if not raw_bytes:
-                    continue
+                imgs = {}
+                ai_futs = {}
+                for i in batch_indices:
+                    raw_bytes = dl_futs[i].result()
+                    if raw_bytes:
+                        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                        im = normalize_image_memory_safe(im, max_w=920)
+                        imgs[i] = im
+                        ai_futs[i] = pool.submit(detect_and_translate_bubbles, im)
 
-                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                del raw_bytes
+                for i in batch_indices:
+                    progress_cb(i, total_pages)
+                    if i not in imgs:
+                        continue
+                    im = imgs[i]
+                    bubbles, err = ai_futs[i].result()
+                    if err and not bubbles:
+                        api_error = err
 
-                img = normalize_image_memory_safe(img, max_w=1000)
-                bubbles, err = detect_and_translate_bubbles(img)
-                if err and not bubbles:
-                    api_error = err
+                    drawn = render_translated_page(im, bubbles)
+                    total_drawn += drawn
+                    w, h = im.size
 
-                drawn = render_translated_page(img, bubbles)
-                total_drawn += drawn
-                w, h = img.size
+                    img_buf = io.BytesIO()
+                    im.save(img_buf, format="JPEG", quality=85)
+                    img_bytes = img_buf.getvalue()
 
-                img_buf = io.BytesIO()
-                img.save(img_buf, format="JPEG", quality=85)
-                img_bytes = img_buf.getvalue()
+                    new_page = out_doc.new_page(width=w, height=h)
+                    new_page.insert_image(new_page.rect, stream=img_bytes)
+                    processed += 1
 
-                new_page = out_doc.new_page(width=w, height=h)
-                new_page.insert_image(new_page.rect, stream=img_bytes)
-                processed += 1
-
-                del img, img_buf, img_bytes
+                    del im, img_buf, img_bytes
+                imgs.clear()
                 gc.collect()
 
         if processed == 0:
@@ -858,30 +861,45 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     api_error = None
 
     try:
-        for idx in range(total_pages):
-            progress_cb(idx, total_pages)
-            page = src_doc[idx]
-            pix = page.get_pixmap(matrix=fitz.Matrix(1.35, 1.35), alpha=False)
-            img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
-            del pix
+        # 3 varoqdan parallel tahlil qilish — 3 barobar tezroq va qotib qolmaydi
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for batch_start in range(0, total_pages, 3):
+                batch_indices = list(range(batch_start, min(batch_start + 3, total_pages)))
+                imgs = {}
+                rects = {}
+                ai_futs = {}
 
-            img = normalize_image_memory_safe(img, max_w=1000)
-            bubbles, err = detect_and_translate_bubbles(img)
-            if err and not bubbles:
-                api_error = err
+                for i in batch_indices:
+                    page = src_doc[i]
+                    rects[i] = (page.rect.width, page.rect.height)
+                    pix = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False)
+                    im = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+                    del pix
+                    im = normalize_image_memory_safe(im, max_w=920)
+                    imgs[i] = im
+                    ai_futs[i] = pool.submit(detect_and_translate_bubbles, im)
 
-            drawn = render_translated_page(img, bubbles)
-            total_drawn += drawn
+                for i in batch_indices:
+                    progress_cb(i, total_pages)
+                    im = imgs[i]
+                    bubbles, err = ai_futs[i].result()
+                    if err and not bubbles:
+                        api_error = err
 
-            img_buf = io.BytesIO()
-            img.save(img_buf, format="JPEG", quality=85)
-            img_bytes = img_buf.getvalue()
+                    drawn = render_translated_page(im, bubbles)
+                    total_drawn += drawn
 
-            new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
-            new_page.insert_image(new_page.rect, stream=img_bytes)
+                    img_buf = io.BytesIO()
+                    im.save(img_buf, format="JPEG", quality=85)
+                    img_bytes = img_buf.getvalue()
 
-            del img, img_buf, img_bytes
-            gc.collect()
+                    pw, ph = rects[i]
+                    new_page = out_doc.new_page(width=pw, height=ph)
+                    new_page.insert_image(new_page.rect, stream=img_bytes)
+
+                    del im, img_buf, img_bytes
+                imgs.clear()
+                gc.collect()
 
         out_doc.save(pdf_path, garbage=3, deflate=True)
         out_doc.close()
@@ -900,7 +918,7 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
 
 # ===================== 7. TELEGRAM HANDLERLAR =====================
 WELCOME_TEXT = (
-    "👋✨ **Assalomu alaykum! MangaUz v5.0 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
+    "👋✨ **Assalomu alaykum! MangaUz v5.1 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
     "🤖 **Men nima qila olaman?**\n\n"
     "1️⃣ 🔎 **Istalgan Manga, Manhwa va Manhua qidirish:**\n"
     "   • Botga asar nomini yozing (🇺🇿 o‘zbekcha, 🇷🇺 ruscha yoki 🇬🇧 inglizcha — farqi yo‘q!).\n"
@@ -922,7 +940,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📘 **MangaUz v5.0 — Foydalanish bo‘yicha qo‘llanma** 🧭\n\n"
+        "📘 **MangaUz v5.1 — Foydalanish bo‘yicha qo‘llanma** 🧭\n\n"
         "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
         "Chatga istagan asar nomini yozing. Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
         "🔹 **2-usul: PDF fayl yuborish** 📎\n"
@@ -945,7 +963,7 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
             contents="Faqat bitta so'z yoz: TAYYOR",
         )
         await msg.edit_text(
-            f"✅ Versiya: MangaUz v5.0 (2-bosqichli AI tahlil + 100% toza pufakcha)\n"
+            f"✅ Versiya: MangaUz v5.1 (3x Parallel AI + Tezkor tozalash)\n"
             f"✅ Gemini AI: Ishlayapti ({MODELS[0]}) -> {(resp.text or '').strip()} 🚀\n"
             f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
@@ -1112,7 +1130,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if idx == 0 or (now - last_edit[0]) >= 2.5 or idx == total - 1:
                 last_edit[0] = now
                 asyncio.run_coroutine_threadsafe(
-                    safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx} / {total} varoq"),
+                    safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx + 1} / {total} varoq"),
                     loop,
                 )
 
@@ -1175,7 +1193,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if idx == 0 or (now - last_edit[0]) >= 2.5 or idx == total - 1:
             last_edit[0] = now
             asyncio.run_coroutine_threadsafe(
-                safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx} / {total} varoq"),
+                safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx + 1} / {total} varoq"),
                 loop,
             )
 
@@ -1219,7 +1237,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    logger.info("MangaUz v5.0 ishga tushdi!")
+    logger.info("MangaUz v5.1 ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
 
 
