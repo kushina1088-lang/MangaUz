@@ -210,10 +210,7 @@ def _translate_single_page_sync(args: tuple[int, bytes, str]) -> tuple[int, str]
             response = ai_client.models.generate_content(
                 model="gemini-3.5-flash-lite",
                 contents=contents,
-                config=types.GenerateContentConfig(
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                    temperature=0.3,
-                ),
+                config=types.GenerateContentConfig(temperature=0.3),
             )
             text = (response.text or "").strip()
             return page_num, (text if text else "Matn topilmadi.")
@@ -298,9 +295,6 @@ def _resolve_search_variants_sync(user_query: str) -> dict:
         resp = ai_client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt,
-            config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-            ),
         )
         raw = (resp.text or "").strip()
         match = re.search(r"\{.*\}", raw, re.DOTALL)
@@ -327,9 +321,6 @@ def _translate_titles_to_uz_sync(titles: list[str]) -> list[str]:
         resp = ai_client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt,
-            config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-            ),
         )
         lines = [ln.strip() for ln in (resp.text or "").splitlines() if ln.strip()]
         if len(lines) == len(titles):
@@ -632,13 +623,42 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.edit_message_text(f"❌ Yuklab olishda xatolik: {e}")
 
 
-def _translate_turbo_sync(pages: list[tuple[bytes, str]]) -> list[str]:
-    tasks = [(idx, p_bytes, p_mime) for idx, (p_bytes, p_mime) in enumerate(pages, start=1)]
+async def _translate_with_progress(pages: list[tuple[bytes, str]], status_msg) -> list[str]:
+    total = len(pages)
     results_map: dict[int, str] = {}
+    completed = 0
+    last_edit = 0.0
+    loop = asyncio.get_running_loop()
+
+    await status_msg.edit_text(
+        f"⚡ **O‘zbekcha tarjima boshlandi!**\n"
+        f"📊 Tayyor: **0 / {total}** varoq (0%)",
+        parse_mode="Markdown",
+    )
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        for page_num, translated_text in pool.map(_translate_single_page_sync, tasks):
+        future_to_idx = {
+            loop.run_in_executor(pool, _translate_single_page_sync, (idx, p_bytes, p_mime)): idx
+            for idx, (p_bytes, p_mime) in enumerate(pages, start=1)
+        }
+        for coro in asyncio.as_completed(future_to_idx):
+            page_num, translated_text = await coro
             results_map[page_num] = translated_text
-    return [results_map[i] for i in range(1, len(pages) + 1)]
+            completed += 1
+            now = time.time()
+            if completed == total or (now - last_edit) >= 1.5:
+                last_edit = now
+                pct = int((completed / total) * 100)
+                try:
+                    await status_msg.edit_text(
+                        f"⚡ **O‘zbek tiliga tarjima qilinmoqda...**\n"
+                        f"📊 Tayyor: **{completed} / {total}** varoq (**{pct}%**)",
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
+
+    return [results_map[i] for i in range(1, total + 1)]
 
 
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -668,7 +688,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text("📎 Iltimos, Manga, Manhwa, Manhua yoki Komiks faylini (PDF, ZIP/CBZ yoki rasm) tashlang.")
         return
 
-    status_msg = await msg.reply_text("⚡ Tezkor o‘zbekcha tarjima boshlandi...")
+    status_msg = await msg.reply_text("📂 Fayl o‘qilmoqda, sahifalar ajratilyapti...")
     try:
         pages = await asyncio.to_thread(_extract_pages_sync, file_bytes, filename)
         if not pages:
@@ -676,7 +696,14 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
 
         total = len(pages)
-        translated_list = await asyncio.to_thread(_translate_turbo_sync, pages)
+        translated_list = await _translate_with_progress(pages, status_msg)
+
+        await status_msg.edit_text(
+            f"📄 **{total} / {total}** varoq tarjima qilindi!\n"
+            f"📦 Endi o‘zbekcha PDF fayl yig‘ilmoqda...",
+            parse_mode="Markdown",
+        )
+
         rendered_images = [
             _render_translation_page(idx, total, txt)
             for idx, txt in enumerate(translated_list, start=1)
