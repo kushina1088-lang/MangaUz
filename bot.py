@@ -64,7 +64,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"MangaUz v5.1 Fast Bot is Live!")
+        self.wfile.write(b"MangaUz v5.2 Multi-Model Bot is Live!")
 
     def log_message(self, format, *args):
         pass
@@ -116,15 +116,20 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 # ===================== 4. GEMINI + MANGADEX =====================
-MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
-# 25 soniyalik qat'iy timeout — hech qachon API da osilib qolmaydi
+# Har bir model alohida kvotaga ega — bittasida 429 chiqsa darhol keyingisiga o'tadi
+MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash",
+]
 client = genai.Client(
     api_key=GEMINI_API_KEY,
     http_options=types.HttpOptions(timeout=25_000),
 )
 
 MANGADEX_API = "https://api.mangadex.org"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.1"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.2"}
 
 SEARCH_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
@@ -147,6 +152,25 @@ class TitleTranslation(BaseModel):
     uz_title: str = Field(description="Asarning o'zbek tilidagi (lotin alifbosi) tabiiy nomi")
 
 
+def _generate_with_fallback(contents, config=None):
+    last_err = None
+    for model_name in MODELS:
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            ), model_name
+        except Exception as e:
+            last_err = e
+            err_s = str(e)
+            logger.warning(f"Model {model_name} xato berdi: {err_s[:140]}")
+            if any(code in err_s for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "503")):
+                continue
+            time.sleep(0.5)
+    raise last_err
+
+
 def get_search_variants(user_query: str) -> list[str]:
     base = user_query.strip()
     uz_markers = ("o'", "g'", "o‘", "g‘", "daraja", "yolg", "ko'tar", "ko‘tar", "jang", "sehr", "qahramon")
@@ -155,8 +179,7 @@ def get_search_variants(user_query: str) -> list[str]:
     variants = [base]
     if needs_ai:
         try:
-            resp = client.models.generate_content(
-                model=MODELS[-1],
+            resp, _ = _generate_with_fallback(
                 contents=(
                     f"Manga/manhwa/manhua nomi: '{base}'. "
                     "Rasmiy inglizcha va ruscha nomlarini JSON array qilib ber (masalan: [\"Solo Leveling\", \"Поднятие уровня в одиночку\"])."
@@ -212,8 +235,7 @@ def translate_titles_fast(items: list[dict]) -> None:
         f"{json.dumps(payload, ensure_ascii=False)}"
     )
     try:
-        resp = client.models.generate_content(
-            model=MODELS[-1],
+        resp, _ = _generate_with_fallback(
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -235,8 +257,7 @@ def translate_single_description(desc: str) -> str:
     if not desc.strip():
         return ""
     try:
-        resp = client.models.generate_content(
-            model=MODELS[-1],
+        resp, _ = _generate_with_fallback(
             contents=f"Quyidagi qisqa manga tavsifini o'zbek tiliga (lotin alifbosi) tabiiy tarjima qil:\n{desc[:320]}",
             config=types.GenerateContentConfig(temperature=0.2),
         )
@@ -485,12 +506,9 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
             except Exception as e:
                 last_err = str(e)
                 logger.error(f"Gemini ({model_name}, urinish {attempt + 1}) xatosi: {e}")
-                if "429" in last_err or "RESOURCE_EXHAUSTED" in last_err:
-                    time.sleep(2.5)
-                elif "404" in last_err or "NOT_FOUND" in last_err:
-                    break
-                else:
-                    time.sleep(0.5)
+                if any(code in last_err for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
+                    break  # Shu model limiti tugagan, darhol keyingi modelga o'tamiz!
+                time.sleep(0.5)
     return [], last_err
 
 
@@ -527,7 +545,6 @@ def clean_and_measure_bubble(
     is_dark = median_sum < 345
     bg_color = (14, 14, 14) if is_dark else (255, 255, 255)
 
-    # 1) C-darajada (tezkor) eski matn to'rtburchagini to'liq bo'yaymiz — 0.1 CPU da soniyadan kam vaqt oladi
     clean_x1 = max(0, tx1_raw - max(4, int(tw * 0.08)))
     clean_y1 = max(0, ty1_raw - max(4, int(th * 0.08)))
     clean_x2 = min(W, tx2_raw + max(4, int(tw * 0.08)))
@@ -535,7 +552,6 @@ def clean_and_measure_bubble(
 
     ImageDraw.Draw(img).rectangle([clean_x1, clean_y1, clean_x2, clean_y2], fill=bg_color)
 
-    # 2) Atrofdagi pufakcha ichida qolgan mayda harf dumlarini tezkor 4-yo'nalishli flood-fill bilan tozalaymiz
     crop = img.crop((ex1, ey1, ex2, ey2))
     cw, ch = crop.size
     pixels = crop.load()
@@ -583,7 +599,6 @@ def clean_and_measure_bubble(
     img.paste(crop, (ex1, ey1))
     del crop
 
-    # 3) Tozalangan pufakchaning haqiqiy ichki kengligi va balandligini o'lchaymiz
     full_px = img.load()
     cx_abs = (clean_x1 + clean_x2) // 2
     cy_abs = (clean_y1 + clean_y2) // 2
@@ -792,10 +807,9 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
     processed = 0
 
     try:
-        # 3 tadan parallel yuklab va AI ga yuborib tezlashtiramiz (512 MB RAM uchun xavfsiz)
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            for batch_start in range(0, total_pages, 3):
-                batch_indices = list(range(batch_start, min(batch_start + 3, total_pages)))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for batch_start in range(0, total_pages, 2):
+                batch_indices = list(range(batch_start, min(batch_start + 2, total_pages)))
                 dl_futs = {i: pool.submit(_download_one_url, urls[i]) for i in batch_indices}
 
                 imgs = {}
@@ -861,10 +875,9 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     api_error = None
 
     try:
-        # 3 varoqdan parallel tahlil qilish — 3 barobar tezroq va qotib qolmaydi
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            for batch_start in range(0, total_pages, 3):
-                batch_indices = list(range(batch_start, min(batch_start + 3, total_pages)))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for batch_start in range(0, total_pages, 2):
+                batch_indices = list(range(batch_start, min(batch_start + 2, total_pages)))
                 imgs = {}
                 rects = {}
                 ai_futs = {}
@@ -918,7 +931,7 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
 
 # ===================== 7. TELEGRAM HANDLERLAR =====================
 WELCOME_TEXT = (
-    "👋✨ **Assalomu alaykum! MangaUz v5.1 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
+    "👋✨ **Assalomu alaykum! MangaUz v5.2 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
     "🤖 **Men nima qila olaman?**\n\n"
     "1️⃣ 🔎 **Istalgan Manga, Manhwa va Manhua qidirish:**\n"
     "   • Botga asar nomini yozing (🇺🇿 o‘zbekcha, 🇷🇺 ruscha yoki 🇬🇧 inglizcha — farqi yo‘q!).\n"
@@ -940,7 +953,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📘 **MangaUz v5.1 — Foydalanish bo‘yicha qo‘llanma** 🧭\n\n"
+        "📘 **MangaUz v5.2 — Foydalanish bo‘yicha qo‘llanma** 🧭\n\n"
         "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
         "Chatga istagan asar nomini yozing. Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
         "🔹 **2-usul: PDF fayl yuborish** 📎\n"
@@ -957,18 +970,22 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ Tizim tekshirilmoqda...")
     try:
-        resp = await asyncio.to_thread(
-            client.models.generate_content,
-            model=MODELS[0],
-            contents="Faqat bitta so'z yoz: TAYYOR",
+        resp, active_model = await asyncio.to_thread(
+            _generate_with_fallback,
+            "Faqat bitta so'z yoz: TAYYOR",
+            None,
         )
         await msg.edit_text(
-            f"✅ Versiya: MangaUz v5.1 (3x Parallel AI + Tezkor tozalash)\n"
-            f"✅ Gemini AI: Ishlayapti ({MODELS[0]}) -> {(resp.text or '').strip()} 🚀\n"
+            f"✅ Versiya: MangaUz v5.2 (4x Ko‘p-modelli zaxira + Tezkor tozalash)\n"
+            f"✅ Faol Gemini model: {active_model} -> {(resp.text or '').strip()} 🚀\n"
             f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
     except Exception as e:
-        await msg.edit_text(f"❌ Gemini API xatosi:\n{str(e)[:300]}")
+        await msg.edit_text(
+            f"❌ Hozirgi API kalitning barcha modellari kvotasi tugagan (429).\n"
+            f"💡 Yechim: Google AI Studio'da yangi loyihada API key yaratib Render'ga qo'ying.\n\n"
+            f"Xato: {str(e)[:220]}"
+        )
 
 
 async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1237,7 +1254,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    logger.info("MangaUz v5.1 ishga tushdi!")
+    logger.info("MangaUz v5.2 ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
 
 
