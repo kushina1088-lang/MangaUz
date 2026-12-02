@@ -4,7 +4,9 @@ import json
 import time
 import asyncio
 import logging
+import threading
 import fitz  # PyMuPDF
+from flask import Flask
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
 from google.genai import types
@@ -23,6 +25,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ===================== RENDER WEB SERVER =====================
+web_app = Flask(__name__)
+
+
+@web_app.route("/")
+def health():
+    return "MangaUz Bot is Live!", 200
+
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    web_app.run(host="0.0.0.0", port=port)
+
+
 # ===================== SOZLAMALAR =====================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -30,7 +46,6 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     raise RuntimeError("TELEGRAM_TOKEN yoki GEMINI_API_KEY o'rnatilmagan!")
 
-# Haqiqiy ishlaydigan Vision model
 VISION_MODEL = "gemini-3.5-flash"
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -48,10 +63,6 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 def detect_and_translate_bubbles(img: Image.Image) -> list[dict]:
-    """
-    Rasm ichidagi faqat oq suhbat pufakchalarini (speech bubbles) topadi,
-    ularning aniq koordinatasini va tabiiy o'zbekcha tarjimasini qaytaradi.
-    """
     prompt = """
 Sen professional manga/manhwa tarjimonisan (tayper va tarjimon).
 Rasmdagi FAQAT oq suhbat pufakchalari (speech bubbles) va matn qutilari ichidagi yozuvlarni top.
@@ -87,7 +98,6 @@ Faqat toza JSON array qaytar, boshqa hech narsa yozma.
 
 
 def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int):
-    """Matn pufakcha ichiga chiroyli va to'liq sig'ishi uchun shrift o'lchamini tanlaydi."""
     words = text.split()
     if not words:
         return get_font(14), []
@@ -123,7 +133,6 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
 
 
 def render_translated_page(img: Image.Image, bubbles: list[dict]) -> Image.Image:
-    """Pufakcha ichidagi eski yozuvni oq rang bilan yopib, ustiga o'zbekcha matn yozadi."""
     if not bubbles:
         return img
 
@@ -148,7 +157,6 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> Image.Image
         if bw < 20 or bh < 15:
             continue
 
-        # Pufakcha chetidagi qora chiziqni kesib yubormaslik uchun biroz ichkariga kiramiz
         pad_x = max(2, int(bw * 0.04))
         pad_y = max(2, int(bh * 0.04))
         ix1, iy1 = x1 + pad_x, y1 + pad_y
@@ -156,7 +164,6 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> Image.Image
         if ix2 <= ix1 or iy2 <= iy1:
             continue
 
-        # Pufakcha ichidagi fon rangini aniqlash (oq yoki qora pufakcha)
         crop = out.crop((ix1, iy1, ix2, iy2))
         pixels = list(crop.getdata())
         avg_brightness = sum((r + g + b) / 3 for r, g, b in pixels) / max(1, len(pixels))
@@ -164,7 +171,6 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> Image.Image
         bg_color = (15, 15, 15) if is_dark else (255, 255, 255)
         fg_color = (255, 255, 255) if is_dark else (15, 15, 15)
 
-        # Yumaloq burchakli tozalash (pufakcha shakliga mos)
         radius = min(18, (ix2 - ix1) // 4, (iy2 - iy1) // 4)
         draw.rounded_rectangle([ix1, iy1, ix2, iy2], radius=radius, fill=bg_color)
 
@@ -243,7 +249,6 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
         page = src_doc[idx]
-        # Xotira (512 MB Render limiti) oshib ketmasligi uchun optimal 1.5x masshtab
         pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
         img = Image.open(io.BytesIO(pix.tobytes("png")))
 
@@ -279,6 +284,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    threading.Thread(target=run_web, daemon=True).start()
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
