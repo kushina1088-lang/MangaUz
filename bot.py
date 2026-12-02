@@ -3,8 +3,10 @@ import io
 import gc
 import json
 import time
+import shutil
 import asyncio
 import logging
+import tempfile
 import threading
 import urllib.request
 from pathlib import Path
@@ -61,7 +63,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"MangaUz Bot is Live!")
+        self.wfile.write(b"MangaUz v4.0 Bot is Live!")
 
     def log_message(self, format, *args):
         pass
@@ -118,7 +120,7 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 
 MANGADEX_API = "https://api.mangadex.org"
 ANILIST_API = "https://graphql.anilist.co"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/3.1"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/4.0"}
 
 SEARCH_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
@@ -130,6 +132,12 @@ class SpeechBubble(BaseModel):
     ymax: int = Field(description="Suhbat pufakchasining (bubble) pastki ichki chegarasi (0..1000)")
     xmax: int = Field(description="Suhbat pufakchasining (bubble) o'ng ichki chegarasi (0..1000)")
     uz: str = Field(description="O'zbek tilidagi (lotin alifbosi, KATTA HARFLARDA) tabiiy tarjima")
+
+
+class LocalizedMeta(BaseModel):
+    id: str
+    uz_title: str = Field(description="Asarning o'zbek tilidagi (lotin alifbosi) tabiiy nomi")
+    uz_desc: str = Field(description="Asar tavsifining o'zbek tilidagi qisqa tarjimasi")
 
 
 def expand_search_queries(user_query: str) -> list[str]:
@@ -190,79 +198,140 @@ def expand_search_queries(user_query: str) -> list[str]:
     return queries[:4]
 
 
+def localize_manga_results(items: list[dict]) -> None:
+    if not items:
+        return
+    payload = [
+        {"id": it["id"], "title": it["title"], "desc": it["desc"]}
+        for it in items
+    ]
+    prompt = (
+        "Quyidagi manga, manhwa va manhua asarlarining nomlari ('title') va tavsiflarini ('desc') "
+        "o'zbek tiliga (lotin alifbosi, O' va G' harflari bilan) ma'noli va tabiiy qilib tarjima qil.\n"
+        "Masalan: 'Solo Leveling' -> 'Yolg‘izlikda daraja ko‘tarish', "
+        "'The Beginning After The End' -> 'Oxiridan keyingi boshlanish', "
+        "'One Punch Man' -> 'Bir zarbali odam'.\n"
+        f"Ma'lumotlar: {json.dumps(payload, ensure_ascii=False)}"
+    )
+    for model_name in MODELS:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=list[LocalizedMeta],
+                    temperature=0.15,
+                ),
+            )
+            translated = json.loads((resp.text or "[]").strip())
+            by_id = {x["id"]: x for x in translated if isinstance(x, dict) and "id" in x}
+            for it in items:
+                tr = by_id.get(it["id"])
+                if tr:
+                    uz_t = (tr.get("uz_title") or "").strip()
+                    uz_d = (tr.get("uz_desc") or "").strip()
+                    if uz_t:
+                        it["uz_title"] = uz_t
+                    if uz_d:
+                        it["uz_desc"] = uz_d
+                    SEARCH_CACHE[it["id"]] = it
+            break
+        except Exception as e:
+            logger.error(f"Sarlavhalarni o'zbekchaga tarjima qilish xatosi: {e}")
+
+
 def search_manga_unified(user_query: str) -> list[dict]:
     queries = expand_search_queries(user_query)
     seen_ids = set()
     results = []
 
-    for q in queries:
-        try:
-            r = requests.get(
-                f"{MANGADEX_API}/manga",
-                params={
+    # Avval boblari ochiq bo'lgan (hasAvailableChapters=true) asarlarni qidiramiz
+    for has_ch in ("true", "false"):
+        for q in queries:
+            try:
+                params = {
                     "title": q,
                     "limit": 8,
                     "includes[]": ["cover_art"],
                     "contentRating[]": ["safe", "suggestive", "erotica"],
-                    "order[relevance]": "desc",
-                },
-                headers=HTTP_HEADERS,
-                timeout=12,
-            )
-            if r.status_code != 200:
-                continue
-            for item in r.json().get("data", []):
-                mid = item["id"]
-                if mid in seen_ids:
-                    continue
-                seen_ids.add(mid)
-                attrs = item.get("attributes", {})
-                titles = attrs.get("title", {})
-                title = (
-                    titles.get("en")
-                    or titles.get("ru")
-                    or next(iter(titles.values()), "Nomsiz asar")
-                )
-                desc_map = attrs.get("description", {})
-                desc = desc_map.get("ru") or desc_map.get("en") or ""
-                year = attrs.get("year") or "—"
-
-                cover_url = None
-                for rel in item.get("relationships", []):
-                    if rel.get("type") == "cover_art":
-                        fname = rel.get("attributes", {}).get("fileName")
-                        if fname:
-                            cover_url = f"https://uploads.mangadex.org/covers/{mid}/{fname}.256.jpg"
-                            break
-
-                entry = {
-                    "id": mid,
-                    "title": title,
-                    "desc": desc[:260],
-                    "year": year,
-                    "cover": cover_url,
+                    "order[followedCount]": "desc",
                 }
-                SEARCH_CACHE[mid] = entry
-                results.append(entry)
-                if len(results) >= 8:
-                    return results
-        except Exception as e:
-            logger.error(f"MangaDex qidiruv xatosi ({q}): {e}")
+                if has_ch == "true":
+                    params["hasAvailableChapters"] = "true"
+
+                r = requests.get(
+                    f"{MANGADEX_API}/manga",
+                    params=params,
+                    headers=HTTP_HEADERS,
+                    timeout=12,
+                )
+                if r.status_code != 200:
+                    continue
+                for item in r.json().get("data", []):
+                    mid = item["id"]
+                    if mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                    attrs = item.get("attributes", {})
+                    titles = attrs.get("title", {})
+                    title = (
+                        titles.get("en")
+                        or titles.get("ru")
+                        or next(iter(titles.values()), "Nomsiz asar")
+                    )
+                    desc_map = attrs.get("description", {})
+                    desc = desc_map.get("ru") or desc_map.get("en") or ""
+                    year = attrs.get("year") or "—"
+
+                    cover_url = None
+                    for rel in item.get("relationships", []):
+                        if rel.get("type") == "cover_art":
+                            fname = rel.get("attributes", {}).get("fileName")
+                            if fname:
+                                cover_url = f"https://uploads.mangadex.org/covers/{mid}/{fname}.256.jpg"
+                                break
+
+                    entry = {
+                        "id": mid,
+                        "title": title,
+                        "uz_title": title,
+                        "desc": desc[:240],
+                        "uz_desc": desc[:240],
+                        "year": year,
+                        "cover": cover_url,
+                    }
+                    SEARCH_CACHE[mid] = entry
+                    results.append(entry)
+                    if len(results) >= 8:
+                        localize_manga_results(results)
+                        return results
+            except Exception as e:
+                logger.error(f"MangaDex qidiruv xatosi ({q}): {e}")
+        if results:
+            break
+
+    localize_manga_results(results)
     return results
 
 
 def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]:
-    for langs in (["ru", "en"], ["en"], ["ru"]):
+    """Avval RU/EN boblarni, topilmasa istalgan tildagi boblarni yuklaydi (Gemini barchasini o'zbekchaga o'giradi)."""
+    for langs in (["ru", "en"], ["en"], ["ru"], None):
         try:
+            params = {
+                "order[chapter]": "asc",
+                "limit": 20,
+                "offset": offset,
+                "contentRating[]": ["safe", "suggestive", "erotica"],
+                "includeExternalUrl": 0,
+            }
+            if langs:
+                params["translatedLanguage[]"] = langs
+
             r = requests.get(
                 f"{MANGADEX_API}/manga/{manga_id}/feed",
-                params={
-                    "translatedLanguage[]": langs,
-                    "order[chapter]": "asc",
-                    "limit": 12,
-                    "offset": offset,
-                    "contentRating[]": ["safe", "suggestive", "erotica"],
-                },
+                params=params,
                 headers=HTTP_HEADERS,
                 timeout=12,
             )
@@ -279,8 +348,10 @@ def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]
             for ch in data:
                 cid = ch["id"]
                 attrs = ch.get("attributes", {})
+                if attrs.get("externalUrl"):
+                    continue
                 ch_num = attrs.get("chapter") or "0"
-                lang = attrs.get("translatedLanguage") or ""
+                lang = attrs.get("translatedLanguage") or "raw"
                 pages_cnt = attrs.get("pages") or 0
                 if pages_cnt == 0:
                     continue
@@ -293,13 +364,15 @@ def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]
                 info = {
                     "id": cid,
                     "manga_id": manga_id,
-                    "manga_title": manga_info.get("title", "Manga"),
+                    "manga_title": manga_info.get("uz_title") or manga_info.get("title", "Manga"),
                     "chapter": ch_num,
                     "lang": lang.upper(),
                     "pages": pages_cnt,
                 }
                 CHAPTER_CACHE[cid] = info
                 chapters.append(info)
+                if len(chapters) >= 12:
+                    break
             if chapters:
                 return chapters, total
         except Exception as e:
@@ -307,7 +380,7 @@ def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]
     return [], 0
 
 
-def download_chapter_images(chapter_id: str) -> list[Image.Image]:
+def get_chapter_page_urls(chapter_id: str) -> list[str]:
     r = requests.get(
         f"{MANGADEX_API}/at-home/server/{chapter_id}",
         headers=HTTP_HEADERS,
@@ -319,26 +392,19 @@ def download_chapter_images(chapter_id: str) -> list[Image.Image]:
     ch_hash = data["chapter"]["hash"]
     files = data["chapter"].get("dataSaver") or data["chapter"].get("data") or []
     folder = "data-saver" if data["chapter"].get("dataSaver") else "data"
-
-    images = []
-    for fname in files:
-        url = f"{base_url}/{folder}/{ch_hash}/{fname}"
-        ir = requests.get(url, headers=HTTP_HEADERS, timeout=20)
-        if ir.status_code == 200:
-            images.append(Image.open(io.BytesIO(ir.content)).convert("RGB"))
-    return images
+    return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files]
 
 
 # ===================== 5. SAHIFA PUFAKCHALARINI ANIQLASH VA TARJIMA =====================
 def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | None]:
     prompt = (
         "Rasmdagi FAQAT suhbat pufakchalari (speech bubbles), fikr bulutlari va hikoyachi ramkalari ichidagi "
-        "ruscha, inglizcha yoki yaponcha gaplarni top.\n"
+        "istalgan tildagi (ruscha, inglizcha, yaponcha, koreyscha, xitoycha, ispancha) gaplarni top.\n"
         "QAT'IY QOIDALAR:\n"
-        "1. Personajlarning kiyimidagi yozuvlarga (masalan futbolkadagi yozuvlarga), fon yozuvlariga va tovush effektlariga (SFX) UMUMAN TEGMA!\n"
+        "1. Personajlarning kiyimidagi yozuvlarga, fon yozuvlariga va tovush effektlariga (SFX) UMUMAN TEGMA!\n"
         "2. Koordinatalar (ymin, xmin, ymax, xmax — 0..1000 oralig'ida) faqat bitta harf qatorini emas, "
         "BUTUN PUFAKCHANING ICHKI MAYDONINI qamrab olsin (lekin pufakchaning qora chizig'iga tegmasin).\n"
-        "3. 'uz' maydoniga o'zbek tilidagi jonli, tabiiy tarjimani KATTA HARFLARDA (masalan: 'DADAJON!', 'OYIJON!') yoz."
+        "3. 'uz' maydoniga o'zbek tilidagi jonli, tabiiy tarjimani KATTA HARFLARDA (O' va G' harflari bilan) yoz."
     )
     last_err = None
     for model_name in MODELS:
@@ -386,15 +452,10 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
 
 # ===================== 6. PUFAKCHANI 100% TOZALASH VA KATTA SHRIFTDA YOZISH =====================
 def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: int) -> tuple[bool, tuple[int, int, int, int]]:
-    """
-    1. Matn hududini biroz kengaytirib eski harflarni TO'LIQ o'chiradi (pufakcha devoriga tegmagan holda).
-    2. Pufakchaning haqiqiy oq/qora bo'shlig'ini o'lchab, matn sig'adigan kattaroq maydonni qaytaradi.
-    """
     W, H = img.size
     bw = x2 - x1
     bh = y2 - y1
 
-    # Eski matn chetlarini kesib qolmaslik uchun qidiruv oynasini biroz kengaytiramiz
     pad_x = max(6, int(bw * 0.14))
     pad_y = max(6, int(bh * 0.18))
     wx1 = max(0, x1 - pad_x)
@@ -406,7 +467,6 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
     cw, ch = crop.size
     pixels = crop.load()
 
-    # Ichki qismning fon rangini aniqlaymiz (oq pufakchami yoki qora)
     inner_lums = []
     for py in range(max(0, y1 - wy1), min(ch, y2 - wy1)):
         for px in range(max(0, x1 - wx1), min(cw, x2 - wx1)):
@@ -423,7 +483,6 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
         lum = (r + g + b) / 3
         return (lum > 100) if is_dark else (lum < 155)
 
-    # Faqat oynaning eng chetki 1 pikselli ramkasiga ulangan qora chiziqlarni (pufakcha devorini) himoyalaymiz
     protected = [[False] * cw for _ in range(ch)]
     q = deque()
 
@@ -447,15 +506,14 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
                     protected[ny][nx] = True
                     q.append((nx, ny))
 
-    # Himoyalanmagan barcha ichki siyohni (eski harflarni) 100% o'chiramiz
     for py in range(ch):
         for px in range(cw):
             if not protected[py][px] and is_ink(px, py):
                 pixels[px, py] = bg_color
 
     img.paste(crop, (wx1, wy1))
+    del crop
 
-    # Endi pufakcha markazidan yuqoriga va pastga qancha bo'sh joy borligini o'lchaymiz (katta shrift uchun)
     full_px = img.load()
     cx_abs = (x1 + x2) // 2
     cy_abs = (y1 + y2) // 2
@@ -481,7 +539,6 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
     while right_x < min(W - 1, x2 + int(W * 0.06)) and is_bg_pixel(right_x + 1, cy_abs):
         right_x += 1
 
-    # Devorga yopishib qolmasligi uchun 10% ichki chekinish beramiz
     mx = max(4, int((right_x - left_x) * 0.10))
     my = max(4, int((bot_y - top_y) * 0.12))
     final_box = (
@@ -513,8 +570,7 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
     if not raw_words:
         return get_font(18), []
 
-    # Shriftni kattaroq diapazondan boshlab moslaymiz (16px dan 56px gacha)
-    start_size = max(18, min(56, int(max_h * 0.36)))
+    start_size = max(18, min(52, int(max_h * 0.36)))
     for size in range(start_size, 14, -1):
         font = get_font(size)
         words = []
@@ -594,96 +650,174 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     return drawn_count
 
 
-def images_to_translated_pdf(images: list[Image.Image], progress_cb) -> tuple[io.BytesIO, int, int, str | None]:
-    total_pages = len(images)
+def normalize_image_memory_safe(img: Image.Image, max_w: int = 1020) -> Image.Image:
+    """512 MB RAM serverda xotira to'lib qolmasligi uchun uzun manhwa rasmlarini xavfsiz o'lchamga keltiradi."""
+    w, h = img.size
+    if w > max_w:
+        ratio = max_w / float(w)
+        new_h = max(1, int(h * ratio))
+        img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+    return img
+
+
+def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | None, int, int, str | None]:
+    """Har bir varoqni bittadan yuklab, tarjima qilib, darhol RAM'dan tozalaydi (512 MB RAM uchun 100% xavfsiz)."""
+    total_pages = len(urls)
+    work_dir = tempfile.mkdtemp(prefix="mangauz_ch_")
+    pdf_path = os.path.join(work_dir, "result.pdf")
     out_doc = fitz.open()
     total_drawn = 0
     api_error = None
+    processed = 0
 
-    for idx, img in enumerate(images):
-        progress_cb(idx, total_pages)
-        bubbles, err = detect_and_translate_bubbles(img)
-        if err and not bubbles:
-            api_error = err
+    try:
+        for idx, url in enumerate(urls):
+            progress_cb(idx, total_pages)
+            try:
+                ir = requests.get(url, headers=HTTP_HEADERS, timeout=20)
+                if ir.status_code != 200:
+                    continue
+                img = Image.open(io.BytesIO(ir.content)).convert("RGB")
+                del ir
+            except Exception as e:
+                logger.warning(f"Sahifa {idx + 1} yuklanmadi: {e}")
+                continue
 
-        drawn = render_translated_page(img, bubbles)
-        total_drawn += drawn
-        w, h = img.size
+            img = normalize_image_memory_safe(img, max_w=1020)
+            bubbles, err = detect_and_translate_bubbles(img)
+            if err and not bubbles:
+                api_error = err
 
-        img_buf = io.BytesIO()
-        img.save(img_buf, format="JPEG", quality=90, optimize=True)
-        img_bytes = img_buf.getvalue()
+            drawn = render_translated_page(img, bubbles)
+            total_drawn += drawn
+            w, h = img.size
 
-        new_page = out_doc.new_page(width=w, height=h)
-        new_page.insert_image(new_page.rect, stream=img_bytes)
+            img_buf = io.BytesIO()
+            img.save(img_buf, format="JPEG", quality=85, optimize=True)
+            img_bytes = img_buf.getvalue()
 
-        del img_buf, img_bytes
+            new_page = out_doc.new_page(width=w, height=h)
+            new_page.insert_image(new_page.rect, stream=img_bytes)
+            processed += 1
+
+            del img, img_buf, img_bytes
+            gc.collect()
+            time.sleep(0.35)
+
+        if processed == 0:
+            out_doc.close()
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return None, 0, 0, api_error or "Sahifalarni yuklab bo'lmadi."
+
+        out_doc.save(pdf_path, garbage=4, deflate=True)
+        out_doc.close()
         gc.collect()
-        time.sleep(0.4)
+        return pdf_path, processed, total_drawn, api_error
+    except Exception as e:
+        try:
+            out_doc.close()
+        except Exception:
+            pass
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise e
 
-    out_buf = io.BytesIO()
-    out_doc.save(out_buf, garbage=4, deflate=True)
-    out_buf.seek(0)
-    out_doc.close()
-    gc.collect()
-    return out_buf, total_pages, total_drawn, api_error
 
-
-def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[io.BytesIO, int, int, str | None]:
+def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str | None, int, int, str | None]:
     src_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(src_doc)
+    work_dir = tempfile.mkdtemp(prefix="mangauz_pdf_")
+    pdf_path = os.path.join(work_dir, "result.pdf")
     out_doc = fitz.open()
     total_drawn = 0
     api_error = None
 
-    for idx in range(total_pages):
-        progress_cb(idx, total_pages)
-        page = src_doc[idx]
-        # Yozuvlar tiniq chiqishi uchun 1.8x kattalikda rasmga olamiz
-        pix = page.get_pixmap(matrix=fitz.Matrix(1.8, 1.8), alpha=False)
-        img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+    try:
+        for idx in range(total_pages):
+            progress_cb(idx, total_pages)
+            page = src_doc[idx]
+            pix = page.get_pixmap(matrix=fitz.Matrix(1.4, 1.4), alpha=False)
+            img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+            del pix
 
-        bubbles, err = detect_and_translate_bubbles(img)
-        if err and not bubbles:
-            api_error = err
+            img = normalize_image_memory_safe(img, max_w=1020)
+            bubbles, err = detect_and_translate_bubbles(img)
+            if err and not bubbles:
+                api_error = err
 
-        drawn = render_translated_page(img, bubbles)
-        total_drawn += drawn
+            drawn = render_translated_page(img, bubbles)
+            total_drawn += drawn
 
-        img_buf = io.BytesIO()
-        img.save(img_buf, format="JPEG", quality=90, optimize=True)
-        img_bytes = img_buf.getvalue()
+            img_buf = io.BytesIO()
+            img.save(img_buf, format="JPEG", quality=85, optimize=True)
+            img_bytes = img_buf.getvalue()
 
-        new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
-        new_page.insert_image(new_page.rect, stream=img_bytes)
+            new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
+            new_page.insert_image(new_page.rect, stream=img_bytes)
 
-        del img, img_buf, img_bytes
+            del img, img_buf, img_bytes
+            gc.collect()
+            time.sleep(0.35)
+
+        out_doc.save(pdf_path, garbage=4, deflate=True)
+        out_doc.close()
+        src_doc.close()
         gc.collect()
-        time.sleep(0.4)
-
-    out_buf = io.BytesIO()
-    out_doc.save(out_buf, garbage=4, deflate=True)
-    out_buf.seek(0)
-    src_doc.close()
-    out_doc.close()
-    gc.collect()
-    return out_buf, total_pages, total_drawn, api_error
+        return pdf_path, total_pages, total_drawn, api_error
+    except Exception as e:
+        try:
+            out_doc.close()
+            src_doc.close()
+        except Exception:
+            pass
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise e
 
 
 # ===================== 7. TELEGRAM HANDLERLAR =====================
+WELCOME_TEXT = (
+    "👋✨ **Assalomu alaykum! MangaUz v4.0 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
+    "🤖 **Men nima qila olaman?**\n\n"
+    "1️⃣ 🔎 **Istalgan Manga, Manhwa va Manhua qidirish:**\n"
+    "   • Botga asar nomini yozing (🇺🇿 o‘zbekcha, 🇷🇺 ruscha yoki 🇬🇧 inglizcha — farqi yo‘q!).\n"
+    "   • Men sizga asarning **asl nomi** bilan birga **🇺🇿 O‘zbekcha nomini** va mazmunini ko‘rsataman.\n"
+    "   • Kerakli bobni tanlasangiz, barcha pufakchalarni o‘zbek tiliga o‘girib, tayyor **📄 PDF kitob** qilib beraman!\n\n"
+    "2️⃣ 📂 **Tayyor PDF fayllarni o‘zbekchaga tarjima qilish:**\n"
+    "   • Qo‘lingizda ruscha, inglizcha, yaponcha, koreyscha yoki xitoycha manga/manhwa **PDF fayli** bormi?\n"
+    "   • Shunchaki shu chatga PDF faylni tashlang — men har bir varoqdagi eski yozuvlarni izsiz tozalab, o‘rniga katta komiks shriftda **🇺🇿 O‘zbekcha tarjimasini** yozib qaytaraman! 🎨✨\n\n"
+    "3️⃣ 🌍 **Barcha tillarni qo‘llab-quvvatlash:**\n"
+    "   • 🇯🇵 Yapon (Manga) • 🇰🇷 Koreys (Manhwa) • 🇨🇳 Xitoy (Manhua) • 🇷🇺 Rus • 🇬🇧 Ingliz\n\n"
+    "💡 **Hoziroq sinab ko‘rish uchun misollar:**\n"
+    "👉 `Solo Leveling`\n"
+    "👉 `The Beginning After The End`\n"
+    "👉 `One Punch Man`\n\n"
+    "⚙️ Tizim holatini tekshirish uchun: /test\n"
+    "❓ Batafsil qo‘llanma uchun: /help"
+)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(WELCOME_TEXT, parse_mode="Markdown")
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 **MangaUz v3.1** botiga xush kelibsiz!\n\n"
-        "1️⃣ **Qidirish:** Istalgan manga, manhwa, manhua yoki komiks nomini yozing "
-        "(o‘zbek, rus yoki ingliz tilida) — men topib, boblarni o‘zbekcha PDF qilib beraman.\n"
-        "2️⃣ **PDF tarjima:** Tayyor manga PDF faylini yuboring — pufakchalarini o‘zbek tiliga o‘girib qaytaraman.\n\n"
-        "Tekshirish uchun: /test",
+        "📘 **MangaUz v4.0 — Foydalanish bo‘yicha qo‘llanma** 🧭\n\n"
+        "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
+        "Chatga istagan asar nomini yozing (masalan: *Yolg‘izlikda daraja ko‘tarish* yoki *Solo Leveling*). "
+        "Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ **1–2 daqiqada** o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
+        "🔹 **2-usul: PDF fayl yuborish** 📎\n"
+        "Agar biror mashhur asar mualliflik huquqi sababli bazada yopiq bo‘lsa, uning PDF faylini boshqa kanaldan yuklab botga yuboring — "
+        "bot uni ham 100% o‘zbek tiliga o‘girib beradi! 🔄📄\n\n"
+        "✨ **Xususiyatlar:**\n"
+        "• Eski matnlar pufakcha ichidan to‘liq o‘chiriladi 🧹\n"
+        "• Kiyim va fon yozuvlariga tegilmaydi 👕🚫\n"
+        "• Yirik va o‘qishga qulay komiks shrift ishlatiladi 🔠",
         parse_mode="Markdown",
     )
 
 
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("Tekshirilmoqda...")
+    msg = await update.message.reply_text("⏳ Tizim tekshirilmoqda...")
     try:
         resp = await asyncio.to_thread(
             client.models.generate_content,
@@ -691,9 +825,9 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
             contents="Faqat bitta so'z yoz: TAYYOR",
         )
         await msg.edit_text(
-            f"✅ Versiya: MangaUz v3.1 (To'liq tozalash + Katta komiks shrift)\n"
-            f"✅ Gemini API: Ishlayapti ({MODELS[0]}) -> {(resp.text or '').strip()}\n"
-            f"✅ Komiks shrift: {'Yuklangan' if HAS_COMIC_FONT else 'Zaxira shrift'}"
+            f"✅ Versiya: MangaUz v4.0 (512MB RAM Anti-Crash + Asl/O'zbekcha sarlavha)\n"
+            f"✅ Gemini AI: Ishlayapti ({MODELS[0]}) -> {(resp.text or '').strip()} 🚀\n"
+            f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
     except Exception as e:
         await msg.edit_text(f"❌ Gemini API xatosi:\n{str(e)[:300]}")
@@ -704,24 +838,31 @@ async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not query or query.startswith("/"):
         return
 
-    status = await update.message.reply_text(f"🔎 «{query}» qidirilmoqda...")
+    status = await update.message.reply_text(f"🔎 «{query}» bo‘yicha qidirilmoqda... ⏳")
     results = await asyncio.to_thread(search_manga_unified, query)
 
     if not results:
         await status.edit_text(
             f"😔 «{query}» bo‘yicha natija topilmadi.\n"
-            "Boshqa nom bilan yozib ko‘ring (masalan: `Solo Leveling` yoki `One Punch Man`).",
+            "💡 Boshqa nom bilan yozib ko‘ring (masalan: `Solo Leveling` yoki `One Punch Man`) "
+            "yoki tayyor PDF faylini yuboring! 📄",
             parse_mode="Markdown",
         )
         return
 
     buttons = []
     for item in results:
-        label = f"📖 {item['title']} ({item['year']})"
-        buttons.append([InlineKeyboardButton(label[:58], callback_data=f"manga:{item['id']}")])
+        orig = item["title"]
+        uz = item.get("uz_title") or orig
+        if uz.lower() != orig.lower():
+            label = f"📖 {orig} — {uz} ({item['year']})"
+        else:
+            label = f"📖 {orig} ({item['year']})"
+        buttons.append([InlineKeyboardButton(label[:60], callback_data=f"manga:{item['id']}")])
 
     await status.edit_text(
-        f"✅ «{query}» bo‘yicha {len(results)} ta natija topildi. Tanlang:",
+        f"✅ «{query}» bo‘yicha **{len(results)} ta** natija topildi! Keraklisini tanlang 👇:",
+        parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
@@ -733,17 +874,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("manga:"):
         manga_id = data.split(":", 1)[1]
-        info = SEARCH_CACHE.get(manga_id, {"title": "Manga", "desc": "", "year": "—"})
+        info = SEARCH_CACHE.get(manga_id, {"title": "Manga", "uz_title": "Manga", "desc": "", "uz_desc": "", "year": "—"})
         chapters, total = await asyncio.to_thread(get_manga_chapters, manga_id, 0)
 
+        orig_title = info.get("title", "Manga")
+        uz_title = info.get("uz_title") or orig_title
+        uz_desc = info.get("uz_desc") or info.get("desc") or ""
+
         if not chapters:
-            await cq.message.reply_text("😔 Bu asarning ochiq boblari topilmadi.")
+            await cq.message.reply_text(
+                f"😔 **{orig_title}** (🇺🇿 _{uz_title}_) uchun bazada ochiq boblar yo‘q (mualliflik huquqi sababli yopilgan).\n\n"
+                "💡 Ro‘yxatdagi boshqa variantini tanlang yoki ushbu bobning **PDF faylini** shu yerga tashlang — "
+                "men uni darrov o‘zbekchaga o‘girib beraman! 📄✨",
+                parse_mode="Markdown",
+            )
             return
 
         buttons = []
         row = []
         for ch in chapters:
-            btn_text = f"{ch['chapter']}-bob ({ch['lang']})"
+            btn_text = f"📄 {ch['chapter']}-bob ({ch['lang']})"
             row.append(InlineKeyboardButton(btn_text, callback_data=f"ch:{ch['id']}"))
             if len(row) == 2:
                 buttons.append(row)
@@ -755,8 +905,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append([InlineKeyboardButton("Keyingi boblar ➡️", callback_data=f"page:{manga_id}:12")])
 
         caption = (
-            f"📖 **{info['title']}** ({info['year']})\n\n"
-            f"{info['desc']}\n\n"
+            f"📖 **Asl nomi:** {orig_title} ({info['year']})\n"
+            f"🇺🇿 **O‘zbekcha nomi:** {uz_title}\n\n"
+            f"📝 {uz_desc}\n\n"
             "👇 Tarjima qilib PDF olish uchun bobni tanlang:"
         )
         if info.get("cover"):
@@ -787,7 +938,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons = []
         row = []
         for ch in chapters:
-            btn_text = f"{ch['chapter']}-bob ({ch['lang']})"
+            btn_text = f"📄 {ch['chapter']}-bob ({ch['lang']})"
             row.append(InlineKeyboardButton(btn_text, callback_data=f"ch:{ch['id']}"))
             if len(row) == 2:
                 buttons.append(row)
@@ -809,19 +960,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chapter_id = data.split(":", 1)[1]
         ch_info = CHAPTER_CACHE.get(chapter_id)
         if not ch_info:
-            await cq.message.reply_text("Sessiya eskirgan, asar nomini qayta qidiring.")
+            await cq.message.reply_text("⏳ Sessiya eskirgan, asar nomini qayta qidiring.")
             return
 
         title_full = f"{ch_info['manga_title']} - {ch_info['chapter']}-bob (Ozbekcha)"
-        status_msg = await cq.message.reply_text(f"📥 **{title_full}** sahifalari yuklanmoqda...", parse_mode="Markdown")
+        status_msg = await cq.message.reply_text(f"📥 **{title_full}** sahifalari tayyorlanmoqda... ⏳", parse_mode="Markdown")
 
         try:
-            images = await asyncio.to_thread(download_chapter_images, chapter_id)
+            urls = await asyncio.to_thread(get_chapter_page_urls, chapter_id)
         except Exception as e:
-            await status_msg.edit_text(f"❌ Bob rasmlarini yuklashda xato: {e}")
+            await status_msg.edit_text(f"❌ Sahifalar ro'yxatini olishda xato: {e}")
             return
 
-        if not images:
+        if not urls:
             await status_msg.edit_text("❌ Sahifalar topilmadi.")
             return
 
@@ -836,48 +987,55 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         def on_progress(idx: int, total: int):
             now = time.time()
-            if idx == 0 or (now - last_edit[0]) >= 3.5 or idx == total - 1:
+            if idx == 0 or (now - last_edit[0]) >= 3.0 or idx == total - 1:
                 last_edit[0] = now
                 asyncio.run_coroutine_threadsafe(
-                    safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\nTayyor: {idx} / {total} varoq"),
+                    safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx} / {total} varoq"),
                     loop,
                 )
 
-        out_buf, total_pages, total_drawn, api_error = await asyncio.to_thread(
-            images_to_translated_pdf, images, on_progress
-        )
-        del images
-        gc.collect()
-
-        if total_drawn == 0 and api_error:
-            await safe_edit(f"⚠️ Gemini API xatosi:\n{api_error[:300]}")
-            return
-
-        await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! PDF yuborilmoqda...")
-        safe_name = title_full.replace("/", "-").replace("\\", "-")[:90]
-        await cq.message.reply_document(
-            document=out_buf,
-            filename=f"{safe_name}.pdf",
-            caption=f"✅ {title_full}\nJami: {total_pages} varoq | Chizilgan pufakchalar: {total_drawn} ta",
-        )
+        pdf_path = None
         try:
-            await status_msg.delete()
-        except Exception:
-            pass
+            pdf_path, total_pages, total_drawn, api_error = await asyncio.to_thread(
+                urls_to_translated_pdf_disk, urls, on_progress
+            )
+            if not pdf_path or (total_drawn == 0 and api_error):
+                await safe_edit(f"⚠️ Xatolik yuz berdi:\n{(api_error or 'Noma’lum xato')[:300]}")
+                return
+
+            await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! PDF yuborilmoqda... 📤")
+            safe_name = title_full.replace("/", "-").replace("\\", "-")[:90]
+            with open(pdf_path, "rb") as f:
+                await cq.message.reply_document(
+                    document=f,
+                    filename=f"{safe_name}.pdf",
+                    caption=f"✅ **{title_full}**\n📄 Jami: {total_pages} varoq | 💬 Tarjima qilingan pufakchalar: {total_drawn} ta",
+                    parse_mode="Markdown",
+                )
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            logger.error(f"Bob tarjima jarayonida xato: {e}")
+            await safe_edit(f"❌ Jarayonda xato yuz berdi: {str(e)[:250]}")
+        finally:
+            if pdf_path:
+                shutil.rmtree(os.path.dirname(pdf_path), ignore_errors=True)
 
 
 async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     if not doc or not (doc.file_name or "").lower().endswith(".pdf"):
-        await update.message.reply_text("Iltimos, PDF fayl yoki manga nomini yuboring.")
+        await update.message.reply_text("📎 Iltimos, PDF fayl yoki manga/manhwa nomini yuboring.")
         return
 
-    status_msg = await update.message.reply_text("📥 PDF yuklab olinmoqda...")
+    status_msg = await update.message.reply_text("📥 PDF fayl yuklab olinmoqda... ⏳")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         pdf_bytes = bytes(await tg_file.download_as_bytearray())
     except Exception as e:
-        await status_msg.edit_text(f"Faylni yuklab olishda xato: {e}")
+        await status_msg.edit_text(f"❌ Faylni yuklab olishda xato: {e}")
         return
 
     base_name = os.path.splitext(doc.file_name)[0]
@@ -893,42 +1051,55 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     def on_progress(idx: int, total: int):
         now = time.time()
-        if idx == 0 or (now - last_edit[0]) >= 3.5 or idx == total - 1:
+        if idx == 0 or (now - last_edit[0]) >= 3.0 or idx == total - 1:
             last_edit[0] = now
             asyncio.run_coroutine_threadsafe(
-                safe_edit(f"🎨 Tarjima qilinmoqda...\nTayyor: {idx} / {total} varoq"),
+                safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx} / {total} varoq"),
                 loop,
             )
 
-    out_buf, total_pages, total_drawn, api_error = await asyncio.to_thread(
-        build_translated_pdf_from_bytes, pdf_bytes, on_progress
-    )
-
-    if total_drawn == 0 and api_error:
-        await safe_edit(f"⚠️ Gemini API xatosi:\n{api_error[:300]}")
-        return
-
-    await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! Fayl yuborilmoqda...")
-    await update.message.reply_document(
-        document=out_buf,
-        filename=f"{uz_title[:90]}.pdf",
-        caption=f"✅ {uz_title}\nJami: {total_pages} varoq | Chizilgan pufakchalar: {total_drawn} ta",
-    )
+    pdf_path = None
     try:
-        await status_msg.delete()
-    except Exception:
-        pass
+        pdf_path, total_pages, total_drawn, api_error = await asyncio.to_thread(
+            build_translated_pdf_from_bytes, pdf_bytes, on_progress
+        )
+        del pdf_bytes
+        gc.collect()
+
+        if not pdf_path or (total_drawn == 0 and api_error):
+            await safe_edit(f"⚠️ Gemini API xatosi:\n{(api_error or 'Noma’lum xato')[:300]}")
+            return
+
+        await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! Fayl yuborilmoqda... 📤")
+        with open(pdf_path, "rb") as f:
+            await update.message.reply_document(
+                document=f,
+                filename=f"{uz_title[:90]}.pdf",
+                caption=f"✅ **{uz_title}**\n📄 Jami: {total_pages} varoq | 💬 Tarjima qilingan pufakchalar: {total_drawn} ta",
+                parse_mode="Markdown",
+            )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.error(f"PDF tarjima xatosi: {e}")
+        await safe_edit(f"❌ Jarayonda xato yuz berdi: {str(e)[:250]}")
+    finally:
+        if pdf_path:
+            shutil.rmtree(os.path.dirname(pdf_path), ignore_errors=True)
 
 
 def main():
     threading.Thread(target=run_web, daemon=True).start()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("test", cmd_test))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    logger.info("MangaUz v3.1 ishga tushdi!")
+    logger.info("MangaUz v4.0 ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
 
 
