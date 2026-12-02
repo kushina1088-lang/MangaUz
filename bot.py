@@ -103,7 +103,7 @@ HAS_COMIC_FONT = ensure_comic_font()
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
-    sz = max(13, size)
+    sz = max(15, size)
     if HAS_COMIC_FONT:
         try:
             return ImageFont.truetype(str(COMIC_FONT_PATH), size=sz)
@@ -377,13 +377,16 @@ def get_chapter_page_urls(chapter_id: str) -> list[str]:
 # ===================== 5. SAHIFA PUFAKCHALARINI ANIQLASH VA TARJIMA =====================
 def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | None]:
     prompt = (
-        "Rasmdagi FAQAT suhbat pufakchalari (speech bubbles), fikr bulutlari va hikoyachi ramkalari ichidagi "
-        "istalgan tildagi (ruscha, inglizcha, yaponcha, koreyscha, xitoycha, ispancha) gaplarni top.\n"
+        "Rasmdagi BARCHA suhbat pufakchalari (speech bubbles), fikr bulutlari, hikoyachi ramkalari, "
+        "ekran/televizor/radio yozuvlari va pufakcha ichidagi mayda replikalarni ham BITTA HAM QOLDIRMASDAN top "
+        "(istalgan tilda: ruscha, inglizcha, yaponcha, koreyscha, xitoycha).\n"
         "QAT'IY QOIDALAR:\n"
-        "1. Personajlarning kiyimidagi yozuvlarga, fon yozuvlariga va tovush effektlariga (SFX) UMUMAN TEGMA!\n"
-        "2. Koordinatalar (ymin, xmin, ymax, xmax — 0..1000 oralig'ida) faqat bitta harf qatorini emas, "
-        "BUTUN PUFAKCHANING ICHKI MAYDONINI qamrab olsin (lekin pufakchaning qora chizig'iga tegmasin).\n"
-        "3. 'uz' maydoniga o'zbek tilidagi jonli, tabiiy tarjimani KATTA HARFLARDA (O' va G' harflari bilan) yoz."
+        "1. Faqat personajlar kiyimidagi yozuvlarga (masalan 'SCHOOL CHILD') va fonga chizilgan katta yaponcha ieroglif effektlarga (SFX) tegma!\n"
+        "2. Pufakcha ichidagi barcha qatorlarni (yuqoridan pastgacha hammasi — qalin va oddiy yozuvlarni qo'shib) BITTA yagona blok qilib ol. "
+        "Koordinatalar (ymin, xmin, ymax, xmax — 0..1000) BUTUN PUFAKCHANING ICHKI MAYDONINI to'liq qamrab olsin.\n"
+        "3. 'uz' maydoniga o'zbek tilidagi jonli, aniq va imloviy bexato tarjimani KATTA HARFLARDA (O' va G' harflari bilan) yoz. "
+        "Masalan: 'ХМЫК' -> 'HIM...', 'КАЖЕТСЯ, МНЕ ПОРА.' -> 'MENING KETISH VAQTIM KELDI SHEKILLI.', 'ТЫ ЕЩЕ КТО?' -> 'SEN O'ZI KIMSAN?'.\n"
+        "4. So'zlarni ma'nosiz harflarga bo'lib yuborma, to'liq tabiiy o'zbekcha jumla tuz."
     )
     last_err = None
     for model_name in MODELS:
@@ -395,7 +398,7 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=list[SpeechBubble],
-                        temperature=0.15,
+                        temperature=0.1,
                     ),
                 )
                 raw = (response.text or "[]").strip()
@@ -435,8 +438,8 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
     bw = x2 - x1
     bh = y2 - y1
 
-    pad_x = max(6, int(bw * 0.14))
-    pad_y = max(6, int(bh * 0.18))
+    pad_x = max(8, int(bw * 0.16))
+    pad_y = max(8, int(bh * 0.20))
     wx1 = max(0, x1 - pad_x)
     wy1 = max(0, y1 - pad_y)
     wx2 = min(W, x2 + pad_x)
@@ -457,10 +460,11 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
     is_dark = median_lum < 110
     bg_color = (15, 15, 15) if is_dark else (255, 255, 255)
 
+    # Eski ruscha/yaponcha qalin harflarning kulrang chetlari ham qolmasligi uchun chegarani kengaytirdik
     def is_ink(px: int, py: int) -> bool:
         r, g, b = pixels[px, py]
         lum = (r + g + b) / 3
-        return (lum > 100) if is_dark else (lum < 155)
+        return (lum > 75) if is_dark else (lum < 190)
 
     protected = [[False] * cw for _ in range(ch)]
     q = deque()
@@ -500,41 +504,40 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
     def is_clean_bg(px: int, py: int) -> bool:
         r, g, b = full_px[px, py]
         lum = (r + g + b) / 3
-        return (lum < 55) if is_dark else (lum > 215)
+        return (lum < 65) if is_dark else (lum > 205)
 
     top_y = cy_abs
-    while top_y > max(0, y1 - int(H * 0.10)) and is_clean_bg(cx_abs, top_y - 1):
+    while top_y > max(0, y1 - int(H * 0.12)) and is_clean_bg(cx_abs, top_y - 1):
         top_y -= 1
 
     bot_y = cy_abs
-    while bot_y < min(H - 1, y2 + int(H * 0.10)) and is_clean_bg(cx_abs, bot_y + 1):
+    while bot_y < min(H - 1, y2 + int(H * 0.12)) and is_clean_bg(cx_abs, bot_y + 1):
         bot_y += 1
 
     left_x = cx_abs
-    while left_x > max(0, x1 - int(W * 0.06)) and is_clean_bg(left_x - 1, cy_abs):
+    while left_x > max(0, x1 - int(W * 0.08)) and is_clean_bg(left_x - 1, cy_abs):
         left_x -= 1
 
     right_x = cx_abs
-    while right_x < min(W - 1, x2 + int(W * 0.06)) and is_clean_bg(right_x + 1, cy_abs):
+    while right_x < min(W - 1, x2 + int(W * 0.08)) and is_clean_bg(right_x + 1, cy_abs):
         right_x += 1
 
-    span_w = max(28, right_x - left_x)
-    span_h = max(24, bot_y - top_y)
-    # Namuna rasmdagidek yirik o'qilishi uchun 12% xavfsiz chekinish — pufakcha devoriga tegmaydi, lekin mayda ham bo'lmaydi
-    mx = max(6, int(span_w * 0.12))
-    my = max(6, int(span_h * 0.11))
+    span_w = max(32, right_x - left_x)
+    span_h = max(28, bot_y - top_y)
+    mx = max(5, int(span_w * 0.08))
+    my = max(5, int(span_h * 0.08))
 
     bx1 = left_x + mx
     by1 = top_y + my
     bx2 = right_x - mx
     by2 = bot_y - my
 
-    if bx2 - bx1 < 28:
-        bx1 = cx_abs - max(14, int(bw * 0.38))
-        bx2 = cx_abs + max(14, int(bw * 0.38))
-    if by2 - by1 < 22:
-        by1 = cy_abs - max(11, int(bh * 0.38))
-        by2 = cy_abs + max(11, int(bh * 0.38))
+    if bx2 - bx1 < 30:
+        bx1 = cx_abs - max(15, int(bw * 0.42))
+        bx2 = cx_abs + max(15, int(bw * 0.42))
+    if by2 - by1 < 24:
+        by1 = cy_abs - max(12, int(bh * 0.42))
+        by2 = cy_abs + max(12, int(bh * 0.42))
 
     return is_dark, (bx1, by1, bx2, by2)
 
@@ -557,11 +560,11 @@ def break_long_word(draw: ImageDraw.ImageDraw, word: str, font: ImageFont.FreeTy
 def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int):
     raw_words = text.split()
     if not raw_words:
-        return get_font(16), []
+        return get_font(18), []
 
-    # Namuna rasmdagi kabi o'qishga qulay yirik shrift (14px dan 42px gacha), pufakcha ichiga sig'adigan eng katta o'lchamni tanlaydi
-    start_size = max(16, min(42, int(max_h * 0.34)))
-    for size in range(start_size, 13, -1):
+    # Yirik va o'qishga qulay shrift (16px dan 54px gacha) — pufakchani to'ldiradi, lekin tashqariga chiqmaydi
+    start_size = max(18, min(54, int(max_h * 0.44)))
+    for size in range(start_size, 15, -1):
         font = get_font(size)
         words = []
         for w in raw_words:
@@ -584,7 +587,7 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
         if current:
             lines.append(current)
 
-        line_h = int(size * 1.18)
+        line_h = int(size * 1.16)
         total_h = len(lines) * line_h
         widest = max(
             (draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0])
@@ -593,7 +596,7 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
         if total_h <= max_h and widest <= max_w:
             return font, lines
 
-    font = get_font(14)
+    font = get_font(15)
     words = []
     for w in raw_words:
         if draw.textbbox((0, 0), w, font=font)[2] > max_w:
@@ -643,7 +646,7 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
         inner_h = max(20, by2 - by1)
         font, lines = wrap_text_to_box(draw, uz_text, inner_w, inner_h)
 
-        line_h = int(font.size * 1.18) if hasattr(font, "size") else 16
+        line_h = int(font.size * 1.16) if hasattr(font, "size") else 18
         total_h = len(lines) * line_h
         curr_y = by1 + ((by2 - by1) - total_h) // 2
 
