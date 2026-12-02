@@ -1,12 +1,16 @@
 import os
 import io
+import gc
 import json
 import time
 import asyncio
 import logging
 import threading
+import urllib.request
 from pathlib import Path
+from collections import deque
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
 import fitz  # PyMuPDF
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
@@ -27,7 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-# ===================== .ENV VA TOKENLARNI YUKLASH =====================
+# ===================== 1. TOKEN VA MUHIT SOZLAMALARI =====================
 def load_env() -> None:
     env_path = Path(__file__).resolve().parent / ".env"
     if not env_path.exists():
@@ -49,7 +53,7 @@ if not BOT_TOKEN or not GEMINI_API_KEY:
     raise RuntimeError("BOT_TOKEN yoki GEMINI_API_KEY o'rnatilmagan!")
 
 
-# ===================== RENDER HEALTH CHECK SERVER =====================
+# ===================== 2. RENDER HEALTH CHECK SERVER =====================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -66,71 +70,188 @@ def run_web():
     server.serve_forever()
 
 
-# ===================== GEMINI VISION SOZLAMALARI =====================
-VISION_MODEL = "gemini-3.5-flash"
-client = genai.Client(api_key=GEMINI_API_KEY)
+# ===================== 3. KOMIKS SHRIFTNI YUKLASH =====================
+FONT_DIR = Path("/tmp/mangauz_fonts")
+COMIC_FONT_PATH = FONT_DIR / "ComicNeue-Bold.ttf"
+COMIC_FONT_URL = (
+    "https://github.com/google/fonts/raw/main/ofl/comicneue/ComicNeue-Bold.ttf"
+)
 
-FONT_CANDIDATES = [
+FALLBACK_FONTS = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
 ]
 
 
+def ensure_comic_font() -> bool:
+    try:
+        FONT_DIR.mkdir(parents=True, exist_ok=True)
+        if not COMIC_FONT_PATH.exists() or COMIC_FONT_PATH.stat().st_size < 10_000:
+            urllib.request.urlretrieve(COMIC_FONT_URL, COMIC_FONT_PATH)
+        return COMIC_FONT_PATH.exists() and COMIC_FONT_PATH.stat().st_size > 10_000
+    except Exception as e:
+        logger.warning(f"Komiks shrift yuklanmadi, zaxira shrift ishlatiladi: {e}")
+        return False
+
+
+HAS_COMIC_FONT = ensure_comic_font()
+
+
 def get_font(size: int) -> ImageFont.FreeTypeFont:
-    for path in FONT_CANDIDATES:
+    sz = max(10, size)
+    if HAS_COMIC_FONT:
+        try:
+            return ImageFont.truetype(str(COMIC_FONT_PATH), size=sz)
+        except Exception:
+            pass
+    for path in FALLBACK_FONTS:
         if os.path.exists(path):
-            return ImageFont.truetype(path, size=max(11, size))
+            return ImageFont.truetype(path, size=sz)
     return ImageFont.load_default()
 
 
-def detect_and_translate_bubbles(img: Image.Image) -> list[dict]:
+# ===================== 4. GEMINI VISION TARJIMA =====================
+MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | None]:
     prompt = """
 Sen professional manga/manhwa tarjimonisan (tayper va tarjimon).
-Rasmdagi FAQAT oq suhbat pufakchalari (speech bubbles) va matn qutilari ichidagi yozuvlarni top.
-Tashqaridagi mayda tovush effektlariga (SFX), suv belgilariga (@...) yoki personaj kiyimidagi yozuvlarga TEGMA.
+Rasmdagi FAQAT suhbat pufakchalari (speech bubbles) va matn qutilari ichidagi ruscha, inglizcha yoki yaponcha yozuvlarni top.
+Tashqaridagi tovush effektlariga (SFX), suv belgilariga (@...) yoki personaj kiyimidagi yozuvlarga TEGMA.
 
 Har bir topilgan pufakcha uchun:
-1. "box_2d": [ymin, xmin, ymax, xmax] — faqat oq pufakchaning ICHKI matn maydoni (0 dan 1000 gacha masshtabda). Pufakcha qora chizig'iga tegib ketmasin!
-2. "uz": matnning tabiiy, jonli o'zbekcha (lotin alifbosida) tarjimasi. Barcha harflarni KATTA HARFLARDA (UPPERCASE) yoz, xuddi professional o'zbek manga tarjimalaridek (masalan: "GENERAL ARTUR, BIZ HALI HAM TAYYOR EMASMIZ!").
+1. "box_2d": [ymin, xmin, ymax, xmax] — faqat matn joylashgan ICHKI hudud (0 dan 1000 gacha masshtabda). Pufakchaning qora chizig'iga tegib ketmasin!
+2. "uz": matnning tabiiy, jonli o'zbekcha (lotin alifbosida) tarjimasi. Barcha harflarni KATTA HARFLARDA (UPPERCASE) yoz (masalan: "SEN O'ZI KIMSAN?"). O'zbekcha o' va g' harflarini to'g'ri yoz (O', G').
 
 Agar rasmda tarjima qilinadigan pufakcha bo'lmasa, bo'sh ro'yxat [] qaytar.
 Faqat toza JSON array qaytar, boshqa hech narsa yozma.
 """
-    for attempt in range(3):
-        try:
-            response = client.models.generate_content(
-                model=VISION_MODEL,
-                contents=[img, prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
-            raw = (response.text or "").strip()
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                if raw.startswith("json"):
-                    raw = raw[4:]
-            data = json.loads(raw)
-            if isinstance(data, list):
-                return data
-        except Exception as e:
-            logger.error(f"Gemini Vision xatosi (urinish {attempt + 1}): {e}")
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                time.sleep(6 * (attempt + 1))
-            else:
-                break
-    return []
+    last_err = None
+    for model_name in MODELS:
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[img, prompt],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
+                )
+                raw = (response.text or "").strip()
+                if raw.startswith("```"):
+                    raw = raw.split("```")[1]
+                    if raw.startswith("json"):
+                        raw = raw[4:]
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    return data, None
+            except Exception as e:
+                last_err = str(e)
+                logger.error(f"Gemini ({model_name}, urinish {attempt + 1}) xatosi: {e}")
+                if "429" in last_err or "RESOURCE_EXHAUSTED" in last_err:
+                    time.sleep(8 * (attempt + 1))
+                elif "404" in last_err or "NOT_FOUND" in last_err:
+                    break
+                else:
+                    time.sleep(2)
+    return [], last_err
+
+
+# ===================== 5. BEZAKLARNI SAQLAGAN HOLDA TOZALASH =====================
+def clean_bubble_safe(img: Image.Image, ix1: int, iy1: int, ix2: int, iy2: int) -> bool:
+    """
+    To'rtburchak chetiga tegib turgan qora chiziqlarni (pufakcha konturi va bezaklarini)
+    Flood-Fill orqali aniqlab HIMOYA QILADI, faqat ichkarida turgan matn harflarini o'chiradi.
+    """
+    crop = img.crop((ix1, iy1, ix2, iy2))
+    w, h = crop.size
+    pixels = crop.load()
+
+    border_lums = []
+    for x in range(w):
+        for y in (0, h - 1):
+            r, g, b = pixels[x, y]
+            border_lums.append((r + g + b) / 3)
+    for y in range(h):
+        for x in (0, w - 1):
+            r, g, b = pixels[x, y]
+            border_lums.append((r + g + b) / 3)
+
+    avg_lum = sum(border_lums) / max(1, len(border_lums))
+    is_dark = avg_lum < 110
+    bg_color = (15, 15, 15) if is_dark else (255, 255, 255)
+
+    protected = [[False] * w for _ in range(h)]
+    q = deque()
+
+    def is_ink(px_x: int, px_y: int) -> bool:
+        r, g, b = pixels[px_x, px_y]
+        lum = (r + g + b) / 3
+        return (lum > 110) if is_dark else (lum < 135)
+
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_ink(x, y) and not protected[y][x]:
+                protected[y][x] = True
+                q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if is_ink(x, y) and not protected[y][x]:
+                protected[y][x] = True
+                q.append((x, y))
+
+    while q:
+        cx, cy = q.popleft()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = cx + dx, cy + dy
+            if 0 <= nx < w and 0 <= ny < h and not protected[ny][nx]:
+                if is_ink(nx, ny):
+                    protected[ny][nx] = True
+                    q.append((nx, ny))
+
+    for y in range(h):
+        for x in range(w):
+            if not protected[y][x] and is_ink(x, y):
+                pixels[x, y] = bg_color
+
+    img.paste(crop, (ix1, iy1))
+    return is_dark
+
+
+# ===================== 6. MATNNI PUFAKCHAGA MOSLAB JOYLASHTIRISH =====================
+def break_long_word(draw: ImageDraw.ImageDraw, word: str, font: ImageFont.FreeTypeFont, max_w: int) -> list[str]:
+    parts = []
+    cur = ""
+    for ch in word:
+        test = cur + ch
+        if (draw.textbbox((0, 0), test, font=font)[2]) <= max_w or not cur:
+            cur = test
+        else:
+            parts.append(cur)
+            cur = ch
+    if cur:
+        parts.append(cur)
+    return parts
 
 
 def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int):
-    words = text.split()
-    if not words:
+    raw_words = text.split()
+    if not raw_words:
         return get_font(14), []
 
-    start_size = max(12, min(42, int(max_h * 0.24)))
-    for size in range(start_size, 10, -1):
+    start_size = max(12, min(42, int(max_h * 0.25)))
+    for size in range(start_size, 9, -1):
         font = get_font(size)
+        words = []
+        for w in raw_words:
+            if draw.textbbox((0, 0), w, font=font)[2] > max_w:
+                words.extend(break_long_word(draw, w, font, max_w))
+            else:
+                words.append(w)
+
         lines = []
         current = ""
         for w in words:
@@ -154,7 +275,7 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
         if total_h <= max_h and widest <= max_w:
             return font, lines
 
-    font = get_font(11)
+    font = get_font(10)
     return font, [text]
 
 
@@ -180,28 +301,21 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> Image.Image
 
         bw = x2 - x1
         bh = y2 - y1
-        if bw < 20 or bh < 15:
+        if bw < 18 or bh < 14:
             continue
 
-        pad_x = max(2, int(bw * 0.04))
-        pad_y = max(2, int(bh * 0.04))
-        ix1, iy1 = x1 + pad_x, y1 + pad_y
-        ix2, iy2 = x2 - pad_x, y2 - pad_y
+        pad_x = max(1, int(bw * 0.02))
+        pad_y = max(1, int(bh * 0.02))
+        ix1, iy1 = max(0, x1 + pad_x), max(0, y1 + pad_y)
+        ix2, iy2 = min(W, x2 - pad_x), min(H, y2 - pad_y)
         if ix2 <= ix1 or iy2 <= iy1:
             continue
 
-        crop = out.crop((ix1, iy1, ix2, iy2))
-        pixels = list(crop.getdata())
-        avg_brightness = sum((r + g + b) / 3 for r, g, b in pixels) / max(1, len(pixels))
-        is_dark = avg_brightness < 110
-        bg_color = (15, 15, 15) if is_dark else (255, 255, 255)
+        is_dark = clean_bubble_safe(out, ix1, iy1, ix2, iy2)
         fg_color = (255, 255, 255) if is_dark else (15, 15, 15)
 
-        radius = min(18, (ix2 - ix1) // 4, (iy2 - iy1) // 4)
-        draw.rounded_rectangle([ix1, iy1, ix2, iy2], radius=radius, fill=bg_color)
-
-        inner_w = max(16, int((ix2 - ix1) * 0.90))
-        inner_h = max(14, int((iy2 - iy1) * 0.90))
+        inner_w = max(14, int((ix2 - ix1) * 0.92))
+        inner_h = max(12, int((iy2 - iy1) * 0.92))
         font, lines = wrap_text_to_box(draw, uz_text, inner_w, inner_h)
 
         line_h = int(font.size * 1.18) if hasattr(font, "size") else 14
@@ -220,29 +334,90 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> Image.Image
 
 def translate_title_uz(filename: str) -> str:
     base = os.path.splitext(filename)[0]
-    try:
-        resp = client.models.generate_content(
-            model=VISION_MODEL,
-            contents=(
-                f"Quyidagi manga/manhwa fayl nomini chiroyli o'zbek tiliga tarjima qil "
-                f"(masalan: 'One Punch-Man 1-bob (Ozbekcha)'). Faqat tayyor nomni yoz: {base}"
-            ),
-        )
-        clean = (resp.text or "").strip().replace("/", "-").replace("\\", "-")
-        if clean:
-            return clean[:90]
-    except Exception:
-        pass
+    for model_name in MODELS:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=(
+                    f"Quyidagi manga/manhwa fayl nomini chiroyli o'zbek tiliga tarjima qil "
+                    f"(masalan: 'One Punch-Man 1-bob (Ozbekcha)'). Faqat tayyor nomni yoz: {base}"
+                ),
+            )
+            clean = (resp.text or "").strip().replace("/", "-").replace("\\", "-")
+            if clean:
+                return clean[:90]
+        except Exception as e:
+            logger.error(f"Sarlavha tarjima xatosi ({model_name}): {e}")
     return f"{base} (Ozbekcha)"
 
 
-# ===================== TELEGRAM HANDLERLAR =====================
+# ===================== 7. TELEGRAM HANDLERLAR =====================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Assalomu alaykum! Manga / Manhwa PDF faylini yuboring.\n"
         "Men har bir sahifadagi suhbat pufakchalarini o'zbek tiliga tarjima qilib, "
-        "rasmlarini buzmasdan tayyor PDF qilib qaytaraman!"
+        "rasmlari va bezaklarini buzmasdan tayyor PDF qilib qaytaraman!\n\n"
+        "Tizim holatini tekshirish uchun: /test"
     )
+
+
+async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.message.reply_text("Tekshirilmoqda...")
+    try:
+        resp = await asyncio.to_thread(
+            client.models.generate_content,
+            model=MODELS[0],
+            contents="Faqat bitta so'z yoz: TAYYOR",
+        )
+        reply = (resp.text or "").strip()
+        await msg.edit_text(
+            f"✅ Gemini API: Ishlayapti ({MODELS[0]})\n"
+            f"✅ Javob: {reply}\n"
+            f"✅ Komiks shrift: {'Yuklangan' if HAS_COMIC_FONT else 'Zaxira shrift'}"
+        )
+    except Exception as e:
+        await msg.edit_text(f"❌ Gemini API xatosi:\n{str(e)[:300]}")
+
+
+def build_translated_pdf_sync(pdf_bytes: bytes, progress_cb) -> tuple[io.BytesIO, int, int, str | None]:
+    src_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    total_pages = len(src_doc)
+    out_doc = fitz.open()
+    total_bubbles = 0
+    api_error = None
+
+    for idx in range(total_pages):
+        progress_cb(idx, total_pages)
+        page = src_doc[idx]
+        pix = page.get_pixmap(matrix=fitz.Matrix(1.4, 1.4), alpha=False)
+        img = Image.open(io.BytesIO(pix.tobytes("png")))
+
+        bubbles, err = detect_and_translate_bubbles(img)
+        if err and not bubbles:
+            api_error = err
+        total_bubbles += len(bubbles)
+        logger.info(f"{idx+1}-sahifa: {len(bubbles)} ta pufakcha topildi")
+
+        translated_img = render_translated_page(img, bubbles)
+
+        img_buf = io.BytesIO()
+        translated_img.save(img_buf, format="JPEG", quality=88, optimize=True)
+        img_bytes = img_buf.getvalue()
+
+        new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
+        new_page.insert_image(new_page.rect, stream=img_bytes)
+
+        del img, translated_img, img_buf, img_bytes
+        gc.collect()
+        time.sleep(0.5)
+
+    out_buf = io.BytesIO()
+    out_doc.save(out_buf, garbage=4, deflate=True)
+    out_buf.seek(0)
+    src_doc.close()
+    out_doc.close()
+    gc.collect()
+    return out_buf, total_pages, total_bubbles, api_error
 
 
 async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -253,55 +428,52 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     status_msg = await update.message.reply_text("PDF yuklab olinmoqda...")
 
-    tg_file = await context.bot.get_file(doc.file_id)
-    pdf_bytes = await tg_file.download_as_bytearray()
-
-    src_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    total_pages = len(src_doc)
-    out_doc = fitz.open()
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        pdf_bytes = bytes(await tg_file.download_as_bytearray())
+    except Exception as e:
+        await status_msg.edit_text(f"Faylni yuklab olishda xato: {e}")
+        return
 
     uz_title = await asyncio.to_thread(translate_title_uz, doc.file_name)
-    last_edit = 0.0
+    loop = asyncio.get_running_loop()
+    last_edit = [0.0]
 
-    for idx in range(total_pages):
+    async def safe_edit(text: str):
+        try:
+            await status_msg.edit_text(text)
+        except Exception:
+            pass
+
+    def on_progress(idx: int, total: int):
         now = time.time()
-        if idx == 0 or (now - last_edit) >= 3.0 or idx == total_pages - 1:
-            try:
-                await status_msg.edit_text(
-                    f"Tarjima qilinmoqda...\nTayyor: {idx} / {total_pages} varoq"
-                )
-                last_edit = now
-            except Exception:
-                pass
+        if idx == 0 or (now - last_edit[0]) >= 3.5 or idx == total - 1:
+            last_edit[0] = now
+            asyncio.run_coroutine_threadsafe(
+                safe_edit(f"Tarjima qilinmoqda...\nTayyor: {idx} / {total} varoq"),
+                loop,
+            )
 
-        page = src_doc[idx]
-        pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
-        img = Image.open(io.BytesIO(pix.tobytes("png")))
+    out_buf, total_pages, total_bubbles, api_error = await asyncio.to_thread(
+        build_translated_pdf_sync, pdf_bytes, on_progress
+    )
 
-        bubbles = await asyncio.to_thread(detect_and_translate_bubbles, img)
-        logger.info(f"{idx+1}-sahifa: {len(bubbles)} ta pufakcha topildi")
-        translated_img = await asyncio.to_thread(render_translated_page, img, bubbles)
+    if total_bubbles == 0 and api_error:
+        await safe_edit(
+            f"⚠️ Gemini API xatosi tufayli tarjima amalga oshmadi:\n{api_error[:300]}"
+        )
+        return
 
-        img_buf = io.BytesIO()
-        translated_img.save(img_buf, format="JPEG", quality=88, optimize=True)
-        img_bytes = img_buf.getvalue()
-
-        new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
-        new_page.insert_image(new_page.rect, stream=img_bytes)
-
-    out_buf = io.BytesIO()
-    out_doc.save(out_buf, garbage=4, deflate=True)
-    out_buf.seek(0)
-    src_doc.close()
-    out_doc.close()
-
-    await status_msg.edit_text(f"Tayyor: {total_pages} / {total_pages} varoq! Fayl yuborilmoqda...")
+    await safe_edit(f"Tayyor: {total_pages} / {total_pages} varoq! Fayl yuborilmoqda...")
 
     out_filename = f"{uz_title}.pdf"
     await update.message.reply_document(
         document=out_buf,
         filename=out_filename,
-        caption=f"✅ {uz_title}\nJami: {total_pages} varoq",
+        caption=(
+            f"✅ {uz_title}\n"
+            f"Jami: {total_pages} varoq | Tarjima qilingan pufakchalar: {total_bubbles} ta"
+        ),
     )
     try:
         await status_msg.delete()
@@ -313,6 +485,7 @@ def main():
     threading.Thread(target=run_web, daemon=True).start()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("test", cmd_test))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     logger.info("MangaUz bot ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
