@@ -5,6 +5,7 @@ import time
 import asyncio
 import logging
 import threading
+from pathlib import Path
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import fitz  # PyMuPDF
 from PIL import Image, ImageDraw, ImageFont
@@ -26,6 +27,28 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# ===================== .ENV VA TOKENLARNI YUKLASH =====================
+def load_env() -> None:
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+load_env()
+
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
+if not BOT_TOKEN or not GEMINI_API_KEY:
+    raise RuntimeError("BOT_TOKEN yoki GEMINI_API_KEY o'rnatilmagan!")
+
+
 # ===================== RENDER HEALTH CHECK SERVER =====================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -43,13 +66,7 @@ def run_web():
     server.serve_forever()
 
 
-# ===================== SOZLAMALAR =====================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-
-if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
-    raise RuntimeError("TELEGRAM_TOKEN yoki GEMINI_API_KEY o'rnatilmagan!")
-
+# ===================== GEMINI VISION SOZLAMALARI =====================
 VISION_MODEL = "gemini-3.5-flash"
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -79,25 +96,30 @@ Har bir topilgan pufakcha uchun:
 Agar rasmda tarjima qilinadigan pufakcha bo'lmasa, bo'sh ro'yxat [] qaytar.
 Faqat toza JSON array qaytar, boshqa hech narsa yozma.
 """
-    try:
-        response = client.models.generate_content(
-            model=VISION_MODEL,
-            contents=[img, prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
-        )
-        raw = (response.text or "").strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        data = json.loads(raw)
-        if isinstance(data, list):
-            return data
-    except Exception as e:
-        logger.error(f"Gemini Vision xatosi: {e}")
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model=VISION_MODEL,
+                contents=[img, prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            raw = (response.text or "").strip()
+            if raw.startswith("```"):
+                raw = raw.split("```")[1]
+                if raw.startswith("json"):
+                    raw = raw[4:]
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return data
+        except Exception as e:
+            logger.error(f"Gemini Vision xatosi (urinish {attempt + 1}): {e}")
+            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                time.sleep(6 * (attempt + 1))
+            else:
+                break
     return []
 
 
@@ -289,7 +311,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     threading.Thread(target=run_web, daemon=True).start()
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     logger.info("MangaUz bot ishga tushdi!")
