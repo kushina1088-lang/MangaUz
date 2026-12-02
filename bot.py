@@ -103,7 +103,7 @@ HAS_COMIC_FONT = ensure_comic_font()
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
-    sz = max(11, size)
+    sz = max(13, size)
     if HAS_COMIC_FONT:
         try:
             return ImageFont.truetype(str(COMIC_FONT_PATH), size=sz)
@@ -503,37 +503,38 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
         return (lum < 55) if is_dark else (lum > 215)
 
     top_y = cy_abs
-    while top_y > max(0, y1 - int(H * 0.08)) and is_clean_bg(cx_abs, top_y - 1):
+    while top_y > max(0, y1 - int(H * 0.10)) and is_clean_bg(cx_abs, top_y - 1):
         top_y -= 1
 
     bot_y = cy_abs
-    while bot_y < min(H - 1, y2 + int(H * 0.08)) and is_clean_bg(cx_abs, bot_y + 1):
+    while bot_y < min(H - 1, y2 + int(H * 0.10)) and is_clean_bg(cx_abs, bot_y + 1):
         bot_y += 1
 
     left_x = cx_abs
-    while left_x > max(0, x1 - int(W * 0.05)) and is_clean_bg(left_x - 1, cy_abs):
+    while left_x > max(0, x1 - int(W * 0.06)) and is_clean_bg(left_x - 1, cy_abs):
         left_x -= 1
 
     right_x = cx_abs
-    while right_x < min(W - 1, x2 + int(W * 0.05)) and is_clean_bg(right_x + 1, cy_abs):
+    while right_x < min(W - 1, x2 + int(W * 0.06)) and is_clean_bg(right_x + 1, cy_abs):
         right_x += 1
 
-    span_w = max(24, right_x - left_x)
-    span_h = max(20, bot_y - top_y)
-    mx = max(8, int(span_w * 0.22))
-    my = max(8, int(span_h * 0.20))
+    span_w = max(28, right_x - left_x)
+    span_h = max(24, bot_y - top_y)
+    # Namuna rasmdagidek yirik o'qilishi uchun 12% xavfsiz chekinish — pufakcha devoriga tegmaydi, lekin mayda ham bo'lmaydi
+    mx = max(6, int(span_w * 0.12))
+    my = max(6, int(span_h * 0.11))
 
     bx1 = left_x + mx
     by1 = top_y + my
     bx2 = right_x - mx
     by2 = bot_y - my
 
-    if bx2 - bx1 < 24:
-        bx1 = cx_abs - max(12, int(bw * 0.32))
-        bx2 = cx_abs + max(12, int(bw * 0.32))
-    if by2 - by1 < 18:
-        by1 = cy_abs - max(10, int(bh * 0.32))
-        by2 = cy_abs + max(10, int(bh * 0.32))
+    if bx2 - bx1 < 28:
+        bx1 = cx_abs - max(14, int(bw * 0.38))
+        bx2 = cx_abs + max(14, int(bw * 0.38))
+    if by2 - by1 < 22:
+        by1 = cy_abs - max(11, int(bh * 0.38))
+        by2 = cy_abs + max(11, int(bh * 0.38))
 
     return is_dark, (bx1, by1, bx2, by2)
 
@@ -556,10 +557,11 @@ def break_long_word(draw: ImageDraw.ImageDraw, word: str, font: ImageFont.FreeTy
 def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int):
     raw_words = text.split()
     if not raw_words:
-        return get_font(14), []
+        return get_font(16), []
 
-    start_size = max(13, min(30, int(max_h * 0.26)))
-    for size in range(start_size, 10, -1):
+    # Namuna rasmdagi kabi o'qishga qulay yirik shrift (14px dan 42px gacha), pufakcha ichiga sig'adigan eng katta o'lchamni tanlaydi
+    start_size = max(16, min(42, int(max_h * 0.34)))
+    for size in range(start_size, 13, -1):
         font = get_font(size)
         words = []
         for w in raw_words:
@@ -582,7 +584,7 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
         if current:
             lines.append(current)
 
-        line_h = int(size * 1.16)
+        line_h = int(size * 1.18)
         total_h = len(lines) * line_h
         widest = max(
             (draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0])
@@ -591,7 +593,7 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
         if total_h <= max_h and widest <= max_w:
             return font, lines
 
-    font = get_font(11)
+    font = get_font(14)
     words = []
     for w in raw_words:
         if draw.textbbox((0, 0), w, font=font)[2] > max_w:
@@ -637,11 +639,11 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
         is_dark, (bx1, by1, bx2, by2) = clean_and_measure_bubble(img, x1, y1, x2, y2)
         fg_color = (255, 255, 255) if is_dark else (12, 12, 12)
 
-        inner_w = max(20, bx2 - bx1)
-        inner_h = max(18, by2 - by1)
+        inner_w = max(24, bx2 - bx1)
+        inner_h = max(20, by2 - by1)
         font, lines = wrap_text_to_box(draw, uz_text, inner_w, inner_h)
 
-        line_h = int(font.size * 1.16) if hasattr(font, "size") else 14
+        line_h = int(font.size * 1.18) if hasattr(font, "size") else 16
         total_h = len(lines) * line_h
         curr_y = by1 + ((by2 - by1) - total_h) // 2
 
