@@ -52,43 +52,44 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY)
 VISION_MODEL = "gemini-3-flash"
 
 MANGADEX_API = "https://api.mangadex.org"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/7.0 (Full Uzbek Visual & Filename Translator)"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/8.0 (Clean No-ParseError UZ Visual Bot)"}
 
 MANGA_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
 
 WELCOME_TEXT = (
-    "✨⛩️ **MangaUz — Butkul O‘zbekcha AI Manga Tarjimon** ⛩️✨\n"
+    "✨⛩️ MangaUz — Butkul O‘zbekcha AI Manga Tarjimon ⛩️✨\n"
     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "📌 **Bot nima qiladi?**\n"
-    "1️⃣ **Rasm ichida va fayl nomida 100% o‘zbekcha tarjima:**\n"
-    "   Manga, Manhwa yoki Komiks (**PDF, ZIP/CBZ yoki rasm**) tashlang — **rasmlari o‘z joyida qoladi**, barcha yozuvlar **o‘zbek tiliga** o‘giriladi va fayl nomi ham **butkul o‘zbekcha** qilib qaytariladi!\n"
-    "2️⃣ **Nomi bilan qidirish (UZ / RU / EN):**\n"
-    "   Asar nomini yozing — **o‘zbekcha va asl nomini**, qaysi tillarda chiqqanini ko‘rsatib, sifatli PDF qilib beraman!\n\n"
-    "🌸 **Fayl tashlang yoki manga nomini yozing!**"
+    "📌 Bot nima qiladi?\n"
+    "1️⃣ Rasm ichida va fayl nomida 100% o‘zbekcha tarjima:\n"
+    "   Manga, Manhwa yoki Komiks (PDF, ZIP/CBZ yoki rasm) tashlang — rasmlari o‘z joyida qoladi, barcha yozuvlar o‘zbek tiliga o‘giriladi va fayl nomi ham butkul o‘zbekcha qilib qaytariladi!\n"
+    "2️⃣ Nomi bilan qidirish (UZ / RU / EN):\n"
+    "   Asar nomini yozing — o‘zbekcha va asl nomini, qaysi tillarda chiqqanini ko‘rsatib, sifatli PDF qilib beraman!\n\n"
+    "🌸 Fayl tashlang yoki manga nomini yozing!"
 )
 
 
 def _safe_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", name).strip()
-    return cleaned[:70] or "MangaUz_O‘zbekcha"
+    cleaned = re.sub(r'[\\/*?:"<>|_]+', " ", name).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:70] or "MangaUz Ozbekcha"
 
 
 def _translate_filename_to_uz_sync(raw_stem: str) -> str:
     prompt = (
-        f"Quyidagi manga/komiks fayl nomini butkul sof O‘ZBEK tiliga tarjima qil va chiroyli ko‘rinishga keltir "
-        f"(masalan: 'One Punch-Man_1-bob_RU_HQ' -> 'Bir Zarbali Odam — 1-bob (O‘zbekcha)'). "
-        f"Ichida RU, EN, HQ kabi xorijiy qisqartmalar qolmasin. Faqat tayyor o‘zbekcha fayl nomini yoz (kengaytmasiz):\n{raw_stem}"
+        f"Quyidagi manga/komiks fayl nomini butkul sof O'ZBEK tiliga tarjima qil va chiroyli ko'rinishga keltir "
+        f"(masalan: 'One Punch-Man_1-bob_RU_HQ' -> 'Bir Zarbali Odam - 1-bob (Ozbekcha)'). "
+        f"Ichida RU, EN, HQ kabi xorijiy qisqartmalar va pastki chiziq qolmasin. Faqat tayyor o'zbekcha fayl nomini yoz:\n{raw_stem}"
     )
     try:
         resp = ai_client.models.generate_content(model=VISION_MODEL, contents=prompt)
-        uz_name = (resp.text or "").strip().splitlines()[0].strip(" \"'`")
+        uz_name = (resp.text or "").strip().splitlines()[0].strip(" \"'`*")
         if uz_name:
             return _safe_filename(uz_name)
     except Exception:
         pass
-    cleaned = re.sub(r"_(RU|EN|JP|KO|ZH|HQ|LQ)", "", raw_stem, flags=re.IGNORECASE)
-    return _safe_filename(f"{cleaned} (O‘zbekcha)")
+    cleaned = re.sub(r"[_-]+(RU|EN|JP|KO|ZH|HQ|LQ)", "", raw_stem, flags=re.IGNORECASE)
+    return _safe_filename(f"{cleaned} (Ozbekcha)")
 
 
 def _get_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -126,7 +127,7 @@ def _build_pdf_chunks(images: list[Image.Image], base_name: str, max_bytes: int 
         part_imgs = rgb_all[i : i + step]
         buf = io.BytesIO()
         part_imgs[0].save(buf, format="PDF", save_all=True, append_images=part_imgs[1:], quality=85)
-        chunks.append((buf.getvalue(), f"{base_name}_{part_num}-qism.pdf"))
+        chunks.append((buf.getvalue(), f"{base_name} ({part_num}-qism).pdf"))
         part_num += 1
     return chunks
 
@@ -503,14 +504,14 @@ def _download_chapter_hq_chunks_sync(ch_info: dict) -> tuple[list[tuple[bytes, s
         imgs = list(pool.map(_fetch_img, files))
 
     clean_title = _safe_filename(ch_info["uz_title"])
-    base_name = f"{clean_title}_{ch_info['chap_num']}-bob_{ch_info['lang']}_HQ"
+    base_name = f"{clean_title} - {ch_info['chap_num']}-bob [{ch_info['lang']}]"
     chunks = _build_pdf_chunks(imgs, base_name)
     return chunks, len(imgs)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
-        await update.message.reply_text(WELCOME_TEXT, parse_mode="Markdown")
+        await update.message.reply_text(WELCOME_TEXT)
 
 
 async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -522,22 +523,22 @@ async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await msg.reply_text("🔎 Qidirish uchun kamida 2 ta harf yozing.")
         return
 
-    wait_msg = await msg.reply_text(f"🔎 **{query}** bo‘yicha qidirilmoqda...", parse_mode="Markdown")
+    wait_msg = await msg.reply_text(f"🔎 {query} bo‘yicha qidirilmoqda...")
     try:
         items = await asyncio.to_thread(_smart_search_titles_sync, query)
         if not items:
             await wait_msg.edit_text("❌ Hech narsa topilmadi. Boshqa nom yozib ko‘ring.")
             return
 
-        lines = ["📚 **Topilgan eng sifatli natijalar:**\n"]
+        lines = ["📚 Topilgan eng sifatli natijalar:\n"]
         buttons = []
         for idx, it in enumerate(items, start=1):
             langs_str = ", ".join(it["langs"][:6]) if it["langs"] else "Noma'lum"
             orig_display = it["ru_title"] if it["ru_title"] else it["en_title"]
             lines.append(
-                f"{idx}. 🇺🇿 **{it['uz_title']}** ({it['kind']})\n"
-                f"   🌐 Asl/Rus nomi: *{orig_display}*\n"
-                f"   📖 Mavjud tillar: `{langs_str}` | Jami bob: **{it['chap_count']} ta**\n"
+                f"{idx}. 🇺🇿 {it['uz_title']} ({it['kind']})\n"
+                f"   🌐 Asl/Rus nomi: {orig_display}\n"
+                f"   📖 Mavjud tillar: {langs_str} | Jami bob: {it['chap_count']} ta\n"
             )
             btn_label = f"{idx}. [{it['kind']}] {it['uz_title'][:28]} ({it['chap_count']} bob)"
             buttons.append([InlineKeyboardButton(btn_label, callback_data=f"mg:{it['short_id']}:0")])
@@ -545,7 +546,6 @@ async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await wait_msg.edit_text(
             "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(buttons),
-            parse_mode="Markdown",
         )
     except Exception as e:
         await wait_msg.edit_text(f"❌ Qidiruvda xatolik yuz berdi: {e}")
@@ -568,7 +568,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.edit_message_text("⚠️ Eski qidiruv ma’lumoti eskirgan. Nomini qayta yozib qidiring.")
             return
 
-        await query.edit_message_text(f"📖 **{mg_info['uz_title']}** boblari yuklanmoqda...", parse_mode="Markdown")
+        await query.edit_message_text(f"📖 {mg_info['uz_title']} boblari yuklanmoqda...")
         try:
             chapters, total = await asyncio.to_thread(_get_chapters_sync, mg_info["full_id"], mg_info, offset)
             if not chapters:
@@ -589,12 +589,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
             orig_display = mg_info["ru_title"] or mg_info["en_title"]
             await query.edit_message_text(
-                f"📑 🇺🇿 **{mg_info['uz_title']}** ({mg_info['kind']})\n"
-                f"🌐 Asl/Rus nomi: *{orig_display}*\n"
-                f"📊 Jami mavjud boblar: **{total} ta**\n\n"
+                f"📑 🇺🇿 {mg_info['uz_title']} ({mg_info['kind']})\n"
+                f"🌐 Asl/Rus nomi: {orig_display}\n"
+                f"📊 Jami mavjud boblar: {total} ta\n\n"
                 "Yuqori sifatda yuklash uchun bobni tanlang:",
                 reply_markup=InlineKeyboardMarkup(buttons),
-                parse_mode="Markdown",
             )
         except Exception as e:
             await query.edit_message_text(f"❌ Boblarni yuklashda xatolik: {e}")
@@ -612,9 +611,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if query.message:
                 for idx, (pdf_bytes, fname) in enumerate(chunks, start=1):
                     cap = (
-                        f"✅ 🇺🇿 **{ch_info['uz_title']}** ({ch_info['orig_title']})\n"
-                        f"📖 **{ch_info['chap_num']}-bob** [{ch_info['lang']}] — **{page_count} varoq**\n"
-                        "🌸 Endi shu PDF faylni botga qayta tashlang — **rasmlarning o‘ziga o‘zbekcha yozib** beraman!"
+                        f"✅ 🇺🇿 {ch_info['uz_title']} ({ch_info['orig_title']})\n"
+                        f"📖 {ch_info['chap_num']}-bob [{ch_info['lang']}] — {page_count} varoq\n"
+                        "🌸 Endi shu PDF faylni botga qayta tashlang — rasmlarning o‘ziga o‘zbekcha yozib beraman!"
                         if idx == len(chunks)
                         else f"📄 {idx}/{len(chunks)}-qism yuklandi..."
                     )
@@ -622,7 +621,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         document=io.BytesIO(pdf_bytes),
                         filename=fname,
                         caption=cap,
-                        parse_mode="Markdown",
                     )
             await query.delete_message()
         except Exception as e:
@@ -637,9 +635,8 @@ async def _translate_visual_with_progress(pages: list[tuple[bytes, str]], status
     loop = asyncio.get_running_loop()
 
     await status_msg.edit_text(
-        f"🎨 **Rasmlarning o‘ziga o‘zbekcha yozish boshlandi!**\n"
-        f"📊 Tayyor: **0 / {total}** varoq (0%)",
-        parse_mode="Markdown",
+        f"🎨 Rasmlarning o‘ziga o‘zbekcha yozish boshlandi!\n"
+        f"📊 Tayyor: 0 / {total} varoq (0%)"
     )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -657,9 +654,8 @@ async def _translate_visual_with_progress(pages: list[tuple[bytes, str]], status
                 pct = int((completed / total) * 100)
                 try:
                     await status_msg.edit_text(
-                        f"🎨 **Rasmlar ichidagi matn o‘zbekchaga o‘girilmoqda...**\n"
-                        f"📊 Tayyor: **{completed} / {total}** varoq (**{pct}%**)",
-                        parse_mode="Markdown",
+                        f"🎨 Rasmlar ichidagi matn o‘zbekchaga o‘girilmoqda...\n"
+                        f"📊 Tayyor: {completed} / {total} varoq ({pct}%)"
                     )
                 except Exception:
                     pass
@@ -680,7 +676,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         photo = msg.photo[-1]
         tg_file = await photo.get_file()
         file_bytes = bytes(await tg_file.download_as_bytearray())
-        filename = "Manga_Sahifa.jpg"
+        filename = "Manga Sahifa.jpg"
     elif msg.document:
         doc = msg.document
         if doc.file_size and doc.file_size > 50 * 1024 * 1024:
@@ -688,7 +684,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         tg_file = await doc.get_file()
         file_bytes = bytes(await tg_file.download_as_bytearray())
-        filename = doc.file_name or "Manga_Fayl.bin"
+        filename = doc.file_name or "Manga Fayl.bin"
 
     if not file_bytes:
         await msg.reply_text("📎 Manga, Manhwa yoki Komiks faylini (PDF, ZIP/CBZ yoki rasm) tashlang.")
@@ -706,9 +702,8 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         edited_images = await _translate_visual_with_progress(pages, status_msg)
 
         await status_msg.edit_text(
-            f"📄 **{total} / {total}** varoq tayyor bo‘ldi!\n"
-            f"📦 **{uz_base_name}.pdf** yig‘ilmoqda...",
-            parse_mode="Markdown",
+            f"📄 {total} / {total} varoq tayyor bo‘ldi!\n"
+            f"📦 {uz_base_name}.pdf yig‘ilmoqda..."
         )
 
         pdf_chunks = await asyncio.to_thread(_build_pdf_chunks, edited_images, uz_base_name)
@@ -716,9 +711,9 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
         for idx, (pdf_bytes, out_name) in enumerate(pdf_chunks, start=1):
             cap = (
-                f"✅ **Butkul o‘zbekcha manga tayyor!**\n"
-                f"📚 **{uz_base_name}**\n"
-                f"📄 Jami: **{total}** varoq | ⚡ Vaqt: **{elapsed} soniya**"
+                f"✅ Butkul o‘zbekcha manga tayyor!\n"
+                f"📚 {uz_base_name}\n"
+                f"📄 Jami: {total} varoq | ⚡ Vaqt: {elapsed} soniya"
                 if idx == len(pdf_chunks)
                 else f"📖 Tarjima PDF ({idx}/{len(pdf_chunks)}-qism)"
             )
@@ -726,7 +721,6 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 document=io.BytesIO(pdf_bytes),
                 filename=out_name,
                 caption=cap,
-                parse_mode="Markdown",
             )
 
         if total <= 3:
@@ -768,7 +762,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, handle_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    print("✅ MangaUz Full Uzbek Visual Bot ishga tushdi!")
+    print("✅ MangaUz Clean Visual Bot ishga tushdi!")
     app.run_polling()
 
 
