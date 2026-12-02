@@ -1,5 +1,5 @@
 python-telegram-bot
 google-genai
 pillow
-pymupdf
+pypdf
 requests
