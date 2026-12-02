@@ -5,8 +5,8 @@ import time
 import asyncio
 import logging
 import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import fitz  # PyMuPDF
-from flask import Flask
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
 from google.genai import types
@@ -25,18 +25,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ===================== RENDER WEB SERVER =====================
-web_app = Flask(__name__)
 
+# ===================== RENDER HEALTH CHECK SERVER =====================
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"MangaUz Bot is Live!")
 
-@web_app.route("/")
-def health():
-    return "MangaUz Bot is Live!", 200
+    def log_message(self, format, *args):
+        pass
 
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
-    web_app.run(host="0.0.0.0", port=port)
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
 
 
 # ===================== SOZLAMALAR =====================
