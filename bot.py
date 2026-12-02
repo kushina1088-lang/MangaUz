@@ -111,7 +111,7 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 # ===================== 4. GEMINI VISION TARJIMA =====================
-MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
@@ -162,10 +162,6 @@ Faqat toza JSON array qaytar, boshqa hech narsa yozma.
 
 # ===================== 5. BEZAKLARNI SAQLAGAN HOLDA TOZALASH =====================
 def clean_bubble_safe(img: Image.Image, ix1: int, iy1: int, ix2: int, iy2: int) -> bool:
-    """
-    To'rtburchak chetiga tegib turgan qora chiziqlarni (pufakcha konturi va bezaklarini)
-    Flood-Fill orqali aniqlab HIMOYA QILADI, faqat ichkarida turgan matn harflarini o'chiradi.
-    """
     crop = img.crop((ix1, iy1, ix2, iy2))
     w, h = crop.size
     pixels = crop.load()
