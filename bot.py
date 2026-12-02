@@ -49,105 +49,63 @@ if not GEMINI_API_KEY:
     raise RuntimeError("XATO: GEMINI_API_KEY topilmadi!")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
+VISION_MODEL = "gemini-3-flash"
 
 MANGADEX_API = "https://api.mangadex.org"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.0 (Turbo 10s UZ Translator & HQ Search)"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/7.0 (Full Uzbek Visual & Filename Translator)"}
 
 MANGA_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
 
 WELCOME_TEXT = (
-    "✨⛩️ **MangaUz — Turbo Qidiruv va O‘zbekcha AI Tarjimon** ⛩️✨\n"
+    "✨⛩️ **MangaUz — Butkul O‘zbekcha AI Manga Tarjimon** ⛩️✨\n"
     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
     "📌 **Bot nima qiladi?**\n"
-    "1️⃣ **Tezkor O‘zbekcha Tarjima (10–15 soniyada):**\n"
-    "   Istalgan **Manga, Manhwa (koreys), Manhua (xitoy) yoki Komiks** faylini (**PDF, ZIP/CBZ yoki rasm**) shu chatga tashlang — barcha sahifalarni **faqat o‘zbek tiliga** soniyalar ichida tarjima qilib qaytaraman!\n"
+    "1️⃣ **Rasm ichida va fayl nomida 100% o‘zbekcha tarjima:**\n"
+    "   Manga, Manhwa yoki Komiks (**PDF, ZIP/CBZ yoki rasm**) tashlang — **rasmlari o‘z joyida qoladi**, barcha yozuvlar **o‘zbek tiliga** o‘giriladi va fayl nomi ham **butkul o‘zbekcha** qilib qaytariladi!\n"
     "2️⃣ **Nomi bilan qidirish (UZ / RU / EN):**\n"
-    "   Asar nomini yozing — **o‘zbekcha va asl nomini**, qaysi tillarda chiqqanini va nechta bob borligini ko‘rsatib, eng sifatli PDF qilib beraman!\n\n"
-    "⚡ **Foydalanish:**\n"
-    "• 📄 **Tarjima qilish uchun:** Fayl yoki rasm tashlang\n"
-    "• 🔎 **Topish uchun:** Manga / Manhwa / Komiks nomini yozing\n\n"
-    "🌸 **Qani, tarjima qilmoqchi bo‘lgan faylingizni tashlang yoki nom yozing!**"
+    "   Asar nomini yozing — **o‘zbekcha va asl nomini**, qaysi tillarda chiqqanini ko‘rsatib, sifatli PDF qilib beraman!\n\n"
+    "🌸 **Fayl tashlang yoki manga nomini yozing!**"
 )
 
 
 def _safe_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/*?:"<>|]+', "_", name).strip()
-    return cleaned[:60] or "MangaUz_fayl"
+    return cleaned[:70] or "MangaUz_O‘zbekcha"
+
+
+def _translate_filename_to_uz_sync(raw_stem: str) -> str:
+    prompt = (
+        f"Quyidagi manga/komiks fayl nomini butkul sof O‘ZBEK tiliga tarjima qil va chiroyli ko‘rinishga keltir "
+        f"(masalan: 'One Punch-Man_1-bob_RU_HQ' -> 'Bir Zarbali Odam — 1-bob (O‘zbekcha)'). "
+        f"Ichida RU, EN, HQ kabi xorijiy qisqartmalar qolmasin. Faqat tayyor o‘zbekcha fayl nomini yoz (kengaytmasiz):\n{raw_stem}"
+    )
+    try:
+        resp = ai_client.models.generate_content(model=VISION_MODEL, contents=prompt)
+        uz_name = (resp.text or "").strip().splitlines()[0].strip(" \"'`")
+        if uz_name:
+            return _safe_filename(uz_name)
+    except Exception:
+        pass
+    cleaned = re.sub(r"_(RU|EN|JP|KO|ZH|HQ|LQ)", "", raw_stem, flags=re.IGNORECASE)
+    return _safe_filename(f"{cleaned} (O‘zbekcha)")
 
 
 def _get_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = [
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
     ]
     for path in candidates:
         if os.path.exists(path):
             try:
-                return ImageFont.truetype(path, size=size)
+                return ImageFont.truetype(path, size=max(11, size))
             except Exception:
                 pass
     return ImageFont.load_default()
-
-
-FONT_HEADER = _get_font(26)
-FONT_BODY = _get_font(23)
-
-
-def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
-    lines: list[str] = []
-    for raw_para in (text or "Matn topilmadi.").splitlines():
-        para = raw_para.strip()
-        if not para:
-            lines.append("")
-            continue
-        words = para.split(" ")
-        current = ""
-        for w in words:
-            test = f"{current} {w}".strip()
-            bbox = draw.textbbox((0, 0), test, font=font)
-            if (bbox[2] - bbox[0]) <= max_width:
-                current = test
-            else:
-                if current:
-                    lines.append(current)
-                current = w
-        if current:
-            lines.append(current)
-    return lines
-
-
-def _render_translation_page(page_num: int, total: int, translated_text: str) -> Image.Image:
-    width, height = 960, 1360
-    img = Image.new("RGB", (width, height), color=(250, 248, 242))
-    draw = ImageDraw.Draw(img)
-
-    draw.rectangle([0, 0, width, 76], fill=(25, 28, 40))
-    draw.text(
-        (36, 22),
-        f"MangaUz  |  {page_num} / {total}-sahifa (O‘zbekcha)",
-        fill=(255, 218, 110),
-        font=FONT_HEADER,
-    )
-
-    margin_x = 42
-    max_width = width - (margin_x * 2)
-    wrapped = _wrap_text(draw, translated_text, FONT_BODY, max_width)
-
-    y = 108
-    for line in wrapped:
-        if y > height - 65:
-            draw.text((margin_x, height - 45), "... (davomi bor)", fill=(120, 120, 120), font=FONT_BODY)
-            break
-        if line == "":
-            y += 16
-            continue
-        draw.text((margin_x, y), line, fill=(22, 24, 30), font=FONT_BODY)
-        y += 34
-
-    return img
 
 
 def _build_pdf_chunks(images: list[Image.Image], base_name: str, max_bytes: int = 47 * 1024 * 1024) -> list[tuple[bytes, str]]:
@@ -155,97 +113,161 @@ def _build_pdf_chunks(images: list[Image.Image], base_name: str, max_bytes: int 
         return []
     rgb_all = [im.convert("RGB") for im in images]
     full_buf = io.BytesIO()
-    rgb_all[0].save(full_buf, format="PDF", save_all=True, append_images=rgb_all[1:])
+    rgb_all[0].save(full_buf, format="PDF", save_all=True, append_images=rgb_all[1:], quality=85)
     full_data = full_buf.getvalue()
 
     if len(full_data) <= max_bytes or len(rgb_all) <= 1:
         return [(full_data, f"{base_name}.pdf")]
 
     chunks: list[tuple[bytes, str]] = []
-    step = 45
+    step = 40
     part_num = 1
     for i in range(0, len(rgb_all), step):
         part_imgs = rgb_all[i : i + step]
         buf = io.BytesIO()
-        part_imgs[0].save(buf, format="PDF", save_all=True, append_images=part_imgs[1:])
+        part_imgs[0].save(buf, format="PDF", save_all=True, append_images=part_imgs[1:], quality=85)
         chunks.append((buf.getvalue(), f"{base_name}_{part_num}-qism.pdf"))
         part_num += 1
     return chunks
 
 
-def _compress_for_fast_ai(raw_bytes: bytes) -> tuple[bytes, str]:
-    try:
-        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        w, h = im.size
-        if w > 1100:
-            new_h = int(h * (1100 / w))
-            im = im.resize((1100, new_h), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=80)
-        return buf.getvalue(), "image/jpeg"
-    except Exception:
-        return raw_bytes, "image/jpeg"
+def _wrap_in_box(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
+    words = text.split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        test = f"{cur} {w}".strip()
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_w:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
 
 
-def _translate_single_page_sync(args: tuple[int, bytes, str]) -> tuple[int, str]:
+def _draw_uzbek_bubbles(orig_im: Image.Image, bubbles: list[dict]) -> Image.Image:
+    im = orig_im.convert("RGB").copy()
+    w, h = im.size
+    draw = ImageDraw.Draw(im)
+
+    for b in bubbles:
+        uz = (b.get("uz") or "").strip()
+        box = b.get("box")
+        if not uz or not isinstance(box, list) or len(box) != 4:
+            continue
+        try:
+            ymin, xmin, ymax, xmax = [float(v) for v in box]
+        except Exception:
+            continue
+
+        x1 = max(0, int((xmin / 1000.0) * w))
+        y1 = max(0, int((ymin / 1000.0) * h))
+        x2 = min(w, int((xmax / 1000.0) * w))
+        y2 = min(h, int((ymax / 1000.0) * h))
+
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < 20 or bh < 14:
+            continue
+
+        pad_x = max(2, int(bw * 0.04))
+        pad_y = max(2, int(bh * 0.04))
+        draw.rounded_rectangle(
+            [x1 - pad_x, y1 - pad_y, x2 + pad_x, y2 + pad_y],
+            radius=min(18, bw // 4, bh // 4),
+            fill=(255, 255, 255),
+        )
+
+        chosen_font = _get_font(12)
+        chosen_lines = [uz]
+        for fsize in range(min(30, max(12, bh // 3)), 10, -2):
+            fnt = _get_font(fsize)
+            lines = _wrap_in_box(draw, uz, fnt, max(20, bw - 6))
+            line_h = fsize + 3
+            if len(lines) * line_h <= bh + 4:
+                chosen_font = fnt
+                chosen_lines = lines
+                break
+        else:
+            chosen_font = _get_font(11)
+            chosen_lines = _wrap_in_box(draw, uz, chosen_font, max(20, bw - 4))
+
+        line_h = getattr(chosen_font, "size", 12) + 3
+        total_text_h = len(chosen_lines) * line_h
+        cur_y = y1 + max(0, (bh - total_text_h) // 2)
+
+        for ln in chosen_lines:
+            if cur_y + line_h > y2 + 6:
+                break
+            lb = draw.textbbox((0, 0), ln, font=chosen_font)
+            lw = lb[2] - lb[0]
+            cur_x = x1 + max(0, (bw - lw) // 2)
+            draw.text((cur_x, cur_y), ln, fill=(15, 15, 18), font=chosen_font)
+            cur_y += line_h
+
+    return im
+
+
+def _translate_image_in_place_sync(args: tuple[int, bytes, str]) -> tuple[int, Image.Image]:
     page_num, img_bytes, mime = args
-    prompt = (
-        f"Bu manga, koreys manhwasi, xitoy manhuasi yoki komiksning {page_num}-sahifasi. "
-        "Sahifadagi barcha dialoglar, fikr bulutlari, sarlavhalar va tovush effektlarini "
-        "o‘qish tartibida o‘qi va FAQAT tabiiy, ravon O‘ZBEK tiliga tarjima qil. "
-        "Boshqa tilda izoh yoki kirish so‘zi yozma — faqat o‘zbekcha tarjima matnini chiqar. "
-        "Matn bo‘lmasa: 'Matn yo‘q (rasmli sahifa).' deb yoz."
-    )
 
     if mime == "text/plain":
         raw_text = img_bytes.decode("utf-8", errors="ignore").strip()
-        contents = [f"Quyidagi sahifa matnini tabiiy o‘zbek tiliga tarjima qil:\n\n{raw_text}"]
-    else:
-        fast_bytes, fast_mime = _compress_for_fast_ai(img_bytes)
-        contents = [types.Part.from_bytes(data=fast_bytes, mime_type=fast_mime), prompt]
+        im = Image.new("RGB", (900, 1280), color=(252, 250, 245))
+        draw = ImageDraw.Draw(im)
+        fnt = _get_font(22)
+        y = 50
+        for ln in _wrap_in_box(draw, raw_text, fnt, 800):
+            draw.text((50, y), ln, fill=(20, 20, 20), font=fnt)
+            y += 30
+        return page_num, im
 
-    last_err = ""
+    orig_im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    w, h = orig_im.size
+    send_im = orig_im
+    if w > 1200:
+        send_im = orig_im.resize((1200, int(h * (1200 / w))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    send_im.save(buf, format="JPEG", quality=85)
+    fast_bytes = buf.getvalue()
+
+    prompt = (
+        "Sen professional manga/manhwa tarjimonisan. Rasmdagi BARCHA dialog pufakchalari, "
+        "fikr bulutlari, muqova sarlavhalari va yozuvlarni top. Har bir yozuvning 0 dan 1000 gacha "
+        "koordinatasini [ymin, xmin, ymax, xmax] ko'rinishida aniq belgilab, ichidagi matnni "
+        "TABIIY va TO'LIQ O'ZBEK TILIGA tarjima qil (ruscha yoki inglizcha so'z umuman qolmasin!). "
+        "Faqat quyidagi JSON ro'yxatni qaytar, boshqa hech narsa yozma:\n"
+        '[{"box": [ymin, xmin, ymax, xmax], "uz": "O\'zbekcha tarjima"}]'
+    )
+
     for attempt in range(4):
         try:
             response = ai_client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=contents,
-                config=types.GenerateContentConfig(temperature=0.3),
+                model=VISION_MODEL,
+                contents=[types.Part.from_bytes(data=fast_bytes, mime_type="image/jpeg"), prompt],
+                config=types.GenerateContentConfig(temperature=0.2),
             )
-            text = (response.text or "").strip()
-            return page_num, (text if text else "Matn topilmadi.")
+            raw = (response.text or "").strip()
+            match = re.search(r"\[.*\]", raw, re.DOTALL)
+            if match:
+                bubbles = json.loads(match.group(0))
+                if isinstance(bubbles, list) and bubbles:
+                    return page_num, _draw_uzbek_bubbles(orig_im, bubbles)
+            return page_num, orig_im
         except Exception as e:
-            last_err = str(e)
-            if "429" in last_err or "RESOURCE_EXHAUSTED" in last_err:
-                time.sleep(3 * (attempt + 1))
+            err = str(e)
+            if "429" in err or "RESOURCE_EXHAUSTED" in err:
+                time.sleep(6 * (attempt + 1))
                 continue
-            time.sleep(1)
-    return page_num, f"Sahifani o‘qishda xatolik: {last_err[:100]}"
+            time.sleep(2)
 
-
-def _split_tall_webtoon_if_needed(raw_bytes: bytes, mime: str) -> list[tuple[bytes, str]]:
-    if mime == "text/plain":
-        return [(raw_bytes, mime)]
-    try:
-        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        w, h = im.size
-        if h <= w * 3.0:
-            return [(raw_bytes, mime)]
-        slice_h = max(int(w * 2.2), 1700)
-        parts: list[tuple[bytes, str]] = []
-        top = 0
-        while top < h:
-            bottom = min(top + slice_h, h)
-            crop = im.crop((0, top, w, bottom))
-            buf = io.BytesIO()
-            crop.save(buf, format="JPEG", quality=82)
-            parts.append((buf.getvalue(), "image/jpeg"))
-            if bottom == h:
-                break
-            top = bottom - 120
-        return parts
-    except Exception:
-        return [(raw_bytes, mime)]
+    return page_num, orig_im
 
 
 def _extract_pages_sync(file_bytes: bytes, filename: str) -> list[tuple[bytes, str]]:
@@ -272,18 +294,11 @@ def _extract_pages_sync(file_bytes: bytes, filename: str) -> list[tuple[bytes, s
             )
             for n in names:
                 raw = zf.read(n)
-                ext = Path(n).suffix.lower().lstrip(".")
-                mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext or 'png'}"
-                raw_pages.append((raw, mime))
+                raw_pages.append((raw, "image/jpeg"))
     else:
-        ext = Path(name_low).suffix.lower().lstrip(".")
-        mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext or 'jpeg'}"
-        raw_pages.append((file_bytes, mime))
+        raw_pages.append((file_bytes, "image/jpeg"))
 
-    final_pages: list[tuple[bytes, str]] = []
-    for p_bytes, p_mime in raw_pages:
-        final_pages.extend(_split_tall_webtoon_if_needed(p_bytes, p_mime))
-    return final_pages
+    return raw_pages
 
 
 def _resolve_search_variants_sync(user_query: str) -> dict:
@@ -292,10 +307,7 @@ def _resolve_search_variants_sync(user_query: str) -> dict:
         '{"uz_title": "O‘zbekcha nomi", "en_query": "Inglizcha nomi", "ru_query": "Ruscha nomi"}'
     )
     try:
-        resp = ai_client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-        )
+        resp = ai_client.models.generate_content(model=VISION_MODEL, contents=prompt)
         raw = (resp.text or "").strip()
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if match:
@@ -318,10 +330,7 @@ def _translate_titles_to_uz_sync(titles: list[str]) -> list[str]:
         "Faqat har birini yangi qatorda, tartib raqamisiz yoz:\n" + "\n".join(titles)
     )
     try:
-        resp = ai_client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-        )
+        resp = ai_client.models.generate_content(model=VISION_MODEL, contents=prompt)
         lines = [ln.strip() for ln in (resp.text or "").splitlines() if ln.strip()]
         if len(lines) == len(titles):
             return lines
@@ -513,10 +522,7 @@ async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await msg.reply_text("🔎 Qidirish uchun kamida 2 ta harf yozing.")
         return
 
-    wait_msg = await msg.reply_text(
-        f"🔎 **{query}** bo‘yicha qidirilmoqda...",
-        parse_mode="Markdown",
-    )
+    wait_msg = await msg.reply_text(f"🔎 **{query}** bo‘yicha qidirilmoqda...", parse_mode="Markdown")
     try:
         items = await asyncio.to_thread(_smart_search_titles_sync, query)
         if not items:
@@ -608,7 +614,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     cap = (
                         f"✅ 🇺🇿 **{ch_info['uz_title']}** ({ch_info['orig_title']})\n"
                         f"📖 **{ch_info['chap_num']}-bob** [{ch_info['lang']}] — **{page_count} varoq**\n"
-                        "🌸 Endi shu PDF faylni botga qayta tashlang — **o‘zbek tiliga** tarjima qilib beraman!"
+                        "🌸 Endi shu PDF faylni botga qayta tashlang — **rasmlarning o‘ziga o‘zbekcha yozib** beraman!"
                         if idx == len(chunks)
                         else f"📄 {idx}/{len(chunks)}-qism yuklandi..."
                     )
@@ -623,35 +629,35 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.edit_message_text(f"❌ Yuklab olishda xatolik: {e}")
 
 
-async def _translate_with_progress(pages: list[tuple[bytes, str]], status_msg) -> list[str]:
+async def _translate_visual_with_progress(pages: list[tuple[bytes, str]], status_msg) -> list[Image.Image]:
     total = len(pages)
-    results_map: dict[int, str] = {}
+    results_map: dict[int, Image.Image] = {}
     completed = 0
     last_edit = 0.0
     loop = asyncio.get_running_loop()
 
     await status_msg.edit_text(
-        f"⚡ **O‘zbekcha tarjima boshlandi!**\n"
+        f"🎨 **Rasmlarning o‘ziga o‘zbekcha yozish boshlandi!**\n"
         f"📊 Tayyor: **0 / {total}** varoq (0%)",
         parse_mode="Markdown",
     )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         future_to_idx = {
-            loop.run_in_executor(pool, _translate_single_page_sync, (idx, p_bytes, p_mime)): idx
+            loop.run_in_executor(pool, _translate_image_in_place_sync, (idx, p_bytes, p_mime)): idx
             for idx, (p_bytes, p_mime) in enumerate(pages, start=1)
         }
         for coro in asyncio.as_completed(future_to_idx):
-            page_num, translated_text = await coro
-            results_map[page_num] = translated_text
+            page_num, edited_img = await coro
+            results_map[page_num] = edited_img
             completed += 1
             now = time.time()
-            if completed == total or (now - last_edit) >= 1.5:
+            if completed == total or (now - last_edit) >= 2.0:
                 last_edit = now
                 pct = int((completed / total) * 100)
                 try:
                     await status_msg.edit_text(
-                        f"⚡ **O‘zbek tiliga tarjima qilinmoqda...**\n"
+                        f"🎨 **Rasmlar ichidagi matn o‘zbekchaga o‘girilmoqda...**\n"
                         f"📊 Tayyor: **{completed} / {total}** varoq (**{pct}%**)",
                         parse_mode="Markdown",
                     )
@@ -674,7 +680,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         photo = msg.photo[-1]
         tg_file = await photo.get_file()
         file_bytes = bytes(await tg_file.download_as_bytearray())
-        filename = f"{photo.file_unique_id}.jpg"
+        filename = "Manga_Sahifa.jpg"
     elif msg.document:
         doc = msg.document
         if doc.file_size and doc.file_size > 50 * 1024 * 1024:
@@ -682,13 +688,13 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         tg_file = await doc.get_file()
         file_bytes = bytes(await tg_file.download_as_bytearray())
-        filename = doc.file_name or f"{doc.file_unique_id}.bin"
+        filename = doc.file_name or "Manga_Fayl.bin"
 
     if not file_bytes:
-        await msg.reply_text("📎 Iltimos, Manga, Manhwa, Manhua yoki Komiks faylini (PDF, ZIP/CBZ yoki rasm) tashlang.")
+        await msg.reply_text("📎 Manga, Manhwa yoki Komiks faylini (PDF, ZIP/CBZ yoki rasm) tashlang.")
         return
 
-    status_msg = await msg.reply_text("📂 Fayl o‘qilmoqda, sahifalar ajratilyapti...")
+    status_msg = await msg.reply_text("📂 Fayl o‘qilmoqda, rasmlar ajratilyapti...")
     try:
         pages = await asyncio.to_thread(_extract_pages_sync, file_bytes, filename)
         if not pages:
@@ -696,26 +702,22 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
 
         total = len(pages)
-        translated_list = await _translate_with_progress(pages, status_msg)
+        uz_base_name = await asyncio.to_thread(_translate_filename_to_uz_sync, Path(filename).stem)
+        edited_images = await _translate_visual_with_progress(pages, status_msg)
 
         await status_msg.edit_text(
-            f"📄 **{total} / {total}** varoq tarjima qilindi!\n"
-            f"📦 Endi o‘zbekcha PDF fayl yig‘ilmoqda...",
+            f"📄 **{total} / {total}** varoq tayyor bo‘ldi!\n"
+            f"📦 **{uz_base_name}.pdf** yig‘ilmoqda...",
             parse_mode="Markdown",
         )
 
-        rendered_images = [
-            _render_translation_page(idx, total, txt)
-            for idx, txt in enumerate(translated_list, start=1)
-        ]
-
-        base_out = f"{_safe_filename(Path(filename).stem)}_UZ"
-        pdf_chunks = await asyncio.to_thread(_build_pdf_chunks, rendered_images, base_out)
+        pdf_chunks = await asyncio.to_thread(_build_pdf_chunks, edited_images, uz_base_name)
         elapsed = round(time.time() - t0, 1)
 
         for idx, (pdf_bytes, out_name) in enumerate(pdf_chunks, start=1):
             cap = (
-                f"✅ **O‘zbekcha tarjima tayyor!**\n"
+                f"✅ **Butkul o‘zbekcha manga tayyor!**\n"
+                f"📚 **{uz_base_name}**\n"
                 f"📄 Jami: **{total}** varoq | ⚡ Vaqt: **{elapsed} soniya**"
                 if idx == len(pdf_chunks)
                 else f"📖 Tarjima PDF ({idx}/{len(pdf_chunks)}-qism)"
@@ -727,10 +729,10 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 parse_mode="Markdown",
             )
 
-        if total <= 5:
-            for idx, im in enumerate(rendered_images, start=1):
+        if total <= 3:
+            for idx, im in enumerate(edited_images, start=1):
                 img_buf = io.BytesIO()
-                im.save(img_buf, format="PNG")
+                im.save(img_buf, format="JPEG", quality=90)
                 img_buf.seek(0)
                 await msg.reply_photo(photo=img_buf, caption=f"📖 {idx}-sahifa (O‘zbekcha)")
 
@@ -766,7 +768,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, handle_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    print("✅ MangaUz Turbo Bot (10-15s UZ Tarjima + UZ/RU/EN Qidiruv) ishga tushdi!")
+    print("✅ MangaUz Full Uzbek Visual Bot ishga tushdi!")
     app.run_polling()
 
 
