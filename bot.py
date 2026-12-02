@@ -208,7 +208,7 @@ def _translate_single_page_sync(args: tuple[int, bytes, str]) -> tuple[int, str]
     for attempt in range(4):
         try:
             response = ai_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=contents,
                 config=types.GenerateContentConfig(
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
@@ -260,7 +260,6 @@ def _extract_pages_sync(file_bytes: bytes, filename: str) -> list[tuple[bytes, s
         for page in reader.pages:
             page_images = list(page.images)
             if page_images:
-                # Sahifadagi eng katta rasmni olamiz
                 biggest = max(page_images, key=lambda im_file: len(im_file.data))
                 raw_pages.append((biggest.data, "image/jpeg"))
             else:
@@ -297,7 +296,7 @@ def _resolve_search_variants_sync(user_query: str) -> dict:
     )
     try:
         resp = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
                 thinking_config=types.ThinkingConfig(thinking_budget=0),
@@ -326,7 +325,7 @@ def _translate_titles_to_uz_sync(titles: list[str]) -> list[str]:
     )
     try:
         resp = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
                 thinking_config=types.ThinkingConfig(thinking_budget=0),
