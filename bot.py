@@ -493,8 +493,6 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
     img.paste(crop, (wx1, wy1))
     del crop
 
-    # Pufakchaning oq/qora ichki bo'shlig'idan tashqariga chiqib ketmasligi uchun
-    # qutini faqat ichki oq/qora hudud bilan cheklaymiz va 22% xavfsiz chekinish beramiz
     full_px = img.load()
     cx_abs = (x1 + x2) // 2
     cy_abs = (y1 + y2) // 2
@@ -504,7 +502,6 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
         lum = (r + g + b) / 3
         return (lum < 55) if is_dark else (lum > 215)
 
-    # Markazdan yuqori, past, chap va o'ng devorgacha bo'lgan haqiqiy oq/qora chegarani topamiz
     top_y = cy_abs
     while top_y > max(0, y1 - int(H * 0.08)) and is_clean_bg(cx_abs, top_y - 1):
         top_y -= 1
@@ -521,7 +518,6 @@ def clean_and_measure_bubble(img: Image.Image, x1: int, y1: int, x2: int, y2: in
     while right_x < min(W - 1, x2 + int(W * 0.05)) and is_clean_bg(right_x + 1, cy_abs):
         right_x += 1
 
-    # Oval pufakchaning yuqori-chap va pastki-o'ng burchaklari devorga tegmasligi uchun 22% ichkariga olamiz
     span_w = max(24, right_x - left_x)
     span_h = max(20, bot_y - top_y)
     mx = max(8, int(span_w * 0.22))
@@ -562,7 +558,6 @@ def wrap_text_to_box(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: in
     if not raw_words:
         return get_font(14), []
 
-    # Sal kichikroq va muvozanatli shrift (11px dan 30px gacha) — pufakchadan chiqib ketmaydi
     start_size = max(13, min(30, int(max_h * 0.26)))
     for size in range(start_size, 10, -1):
         font = get_font(size)
@@ -682,7 +677,6 @@ def _download_one_url(url: str) -> bytes | None:
 
 
 def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | None, int, int, str | None]:
-    """Sahifalarni 3 tadan parallel yuklab olib, birin-ketin tez tarjima qiladi."""
     total_pages = len(urls)
     work_dir = tempfile.mkdtemp(prefix="mangauz_ch_")
     pdf_path = os.path.join(work_dir, "result.pdf")
@@ -878,8 +872,7 @@ async def handle_search_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         buttons.append([InlineKeyboardButton(label[:60], callback_data=f"manga:{item['id']}")])
 
     await status.edit_text(
-        f"✅ «{query}» bo‘yicha **{len(results)} ta** natija topildi! Keraklisini tanlang 👇:",
-        parse_mode="Markdown",
+        f"✅ «{query}» bo‘yicha {len(results)} ta natija topildi! Keraklisini tanlang 👇:",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
@@ -904,10 +897,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not chapters:
             await cq.message.reply_text(
-                f"😔 **{orig_title}** (🇺🇿 _{uz_title}_) uchun bazada ochiq boblar yo‘q (mualliflik huquqi sababli yopilgan).\n\n"
-                "💡 Ro‘yxatdagi boshqa variantini tanlang yoki ushbu bobning **PDF faylini** shu yerga tashlang — "
-                "men uni darrov o‘zbekchaga o‘girib beraman! 📄✨",
-                parse_mode="Markdown",
+                f"😔 {orig_title} (🇺🇿 {uz_title}) uchun bazada ochiq boblar yo‘q (mualliflik huquqi sababli yopilgan).\n\n"
+                "💡 Ro‘yxatdagi boshqa variantini tanlang yoki ushbu bobning PDF faylini shu yerga tashlang — "
+                "men uni darrov o‘zbekchaga o‘girib beraman! 📄✨"
             )
             return
 
@@ -926,8 +918,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append([InlineKeyboardButton("Keyingi boblar ➡️", callback_data=f"page:{manga_id}:12")])
 
         caption = (
-            f"📖 **Asl nomi:** {orig_title} ({info['year']})\n"
-            f"🇺🇿 **O‘zbekcha nomi:** {uz_title}\n\n"
+            f"📖 Asl nomi: {orig_title} ({info['year']})\n"
+            f"🇺🇿 O‘zbekcha nomi: {uz_title}\n\n"
             f"📝 {uz_desc}\n\n"
             "👇 Tarjima qilib PDF olish uchun bobni tanlang:"
         )
@@ -936,7 +928,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await cq.message.reply_photo(
                     photo=info["cover"],
                     caption=caption[:1000],
-                    parse_mode="Markdown",
                     reply_markup=InlineKeyboardMarkup(buttons),
                 )
                 return
@@ -944,7 +935,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
         await cq.message.reply_text(
             caption[:4000],
-            parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(buttons),
         )
 
@@ -985,7 +975,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         title_full = f"{ch_info['manga_title']} - {ch_info['chapter']}-bob (Ozbekcha)"
-        status_msg = await cq.message.reply_text(f"📥 **{title_full}** sahifalari tayyorlanmoqda... ⚡", parse_mode="Markdown")
+        status_msg = await cq.message.reply_text(f"📥 {title_full} sahifalari tayyorlanmoqda... ⚡")
 
         try:
             urls = await asyncio.to_thread(get_chapter_page_urls, chapter_id)
@@ -1030,8 +1020,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await cq.message.reply_document(
                     document=f,
                     filename=f"{safe_name}.pdf",
-                    caption=f"✅ **{title_full}**\n📄 Jami: {total_pages} varoq | 💬 Tarjima qilingan pufakchalar: {total_drawn} ta",
-                    parse_mode="Markdown",
+                    caption=f"✅ {title_full}\n📄 Jami: {total_pages} varoq | 💬 Tarjima qilingan pufakchalar: {total_drawn} ta",
                 )
             try:
                 await status_msg.delete()
@@ -1096,8 +1085,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_document(
                 document=f,
                 filename=f"{uz_title[:90]}.pdf",
-                caption=f"✅ **{uz_title}**\n📄 Jami: {total_pages} varoq | 💬 Tarjima qilingan pufakchalar: {total_drawn} ta",
-                parse_mode="Markdown",
+                caption=f"✅ {uz_title}\n📄 Jami: {total_pages} varoq | 💬 Tarjima qilingan pufakchalar: {total_drawn} ta",
             )
         try:
             await status_msg.delete()
