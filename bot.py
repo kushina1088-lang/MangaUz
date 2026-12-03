@@ -36,6 +36,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+MAX_PAGES = 50
+
 
 # ===================== 1. TOKEN VA MUHIT =====================
 def load_env() -> None:
@@ -59,12 +61,16 @@ if not BOT_TOKEN or not GEMINI_API_KEY:
     raise RuntimeError("BOT_TOKEN yoki GEMINI_API_KEY o'rnatilmagan!")
 
 
-# ===================== 2. RENDER WEB SERVER =====================
+# ===================== 2. RENDER + UPTIMEROBOT WEB SERVER =====================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"MangaUz v5.2 Multi-Model Bot is Live!")
+        self.wfile.write(b"MangaUz v5.4 Fast 50-Page AI Bot is Live!")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
 
     def log_message(self, format, *args):
         pass
@@ -116,20 +122,20 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 # ===================== 4. GEMINI + MANGADEX =====================
-# Har bir model alohida kvotaga ega — bittasida 429 chiqsa darhol keyingisiga o'tadi
+# Eng kuchli va eng tezkor modellar tartiblangan (bittasi limitga tushsa keyingisiga o'tadi)
 MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
 ]
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=25_000),
+    http_options=types.HttpOptions(timeout=20_000),
 )
 
 MANGADEX_API = "https://api.mangadex.org"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.2"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.4"}
 
 SEARCH_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
@@ -167,7 +173,7 @@ def _generate_with_fallback(contents, config=None):
             logger.warning(f"Model {model_name} xato berdi: {err_s[:140]}")
             if any(code in err_s for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "503")):
                 continue
-            time.sleep(0.5)
+            time.sleep(0.25)
     raise last_err
 
 
@@ -400,7 +406,7 @@ def get_chapter_page_urls(chapter_id: str) -> list[str]:
     ch_hash = data["chapter"]["hash"]
     files = data["chapter"].get("dataSaver") or data["chapter"].get("data") or []
     folder = "data-saver" if data["chapter"].get("dataSaver") else "data"
-    return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files]
+    return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files][:MAX_PAGES]
 
 
 # ===================== 5. TEZKOR 2-BOSQICHLI AI TAHLIL =====================
@@ -507,8 +513,8 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
                 last_err = str(e)
                 logger.error(f"Gemini ({model_name}, urinish {attempt + 1}) xatosi: {e}")
                 if any(code in last_err for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
-                    break  # Shu model limiti tugagan, darhol keyingi modelga o'tamiz!
-                time.sleep(0.5)
+                    break
+                time.sleep(0.25)
     return [], last_err
 
 
@@ -778,12 +784,15 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     return drawn_count
 
 
-def normalize_image_memory_safe(img: Image.Image, max_w: int = 920) -> Image.Image:
+def normalize_image_memory_safe(img: Image.Image, max_w: int = 800, max_h: int = 2600) -> Image.Image:
     w, h = img.size
+    scale = 1.0
     if w > max_w:
-        ratio = max_w / float(w)
-        new_h = max(1, int(h * ratio))
-        img = img.resize((max_w, new_h), Image.Resampling.BILINEAR)
+        scale = min(scale, max_w / float(w))
+    if h > max_h:
+        scale = min(scale, max_h / float(h))
+    if scale < 1.0:
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
     return img
 
 
@@ -798,6 +807,7 @@ def _download_one_url(url: str) -> bytes | None:
 
 
 def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | None, int, int, str | None]:
+    urls = urls[:MAX_PAGES]
     total_pages = len(urls)
     work_dir = tempfile.mkdtemp(prefix="mangauz_ch_")
     pdf_path = os.path.join(work_dir, "result.pdf")
@@ -807,9 +817,9 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
     processed = 0
 
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            for batch_start in range(0, total_pages, 2):
-                batch_indices = list(range(batch_start, min(batch_start + 2, total_pages)))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for batch_start in range(0, total_pages, 4):
+                batch_indices = list(range(batch_start, min(batch_start + 4, total_pages)))
                 dl_futs = {i: pool.submit(_download_one_url, urls[i]) for i in batch_indices}
 
                 imgs = {}
@@ -818,7 +828,7 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
                     raw_bytes = dl_futs[i].result()
                     if raw_bytes:
                         im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                        im = normalize_image_memory_safe(im, max_w=920)
+                        im = normalize_image_memory_safe(im, max_w=800)
                         imgs[i] = im
                         ai_futs[i] = pool.submit(detect_and_translate_bubbles, im)
 
@@ -836,7 +846,7 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
                     w, h = im.size
 
                     img_buf = io.BytesIO()
-                    im.save(img_buf, format="JPEG", quality=85)
+                    im.save(img_buf, format="JPEG", quality=84)
                     img_bytes = img_buf.getvalue()
 
                     new_page = out_doc.new_page(width=w, height=h)
@@ -867,7 +877,12 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
 
 def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str | None, int, int, str | None]:
     src_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    total_pages = len(src_doc)
+    raw_total = len(src_doc)
+    if raw_total > MAX_PAGES:
+        src_doc.close()
+        return None, raw_total, 0, f"PDF juda katta ({raw_total} varoq). Maksimal ruxsat etilgan hajm: {MAX_PAGES} varoq!"
+
+    total_pages = raw_total
     work_dir = tempfile.mkdtemp(prefix="mangauz_pdf_")
     pdf_path = os.path.join(work_dir, "result.pdf")
     out_doc = fitz.open()
@@ -875,20 +890,22 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     api_error = None
 
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            for batch_start in range(0, total_pages, 2):
-                batch_indices = list(range(batch_start, min(batch_start + 2, total_pages)))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for batch_start in range(0, total_pages, 4):
+                batch_indices = list(range(batch_start, min(batch_start + 4, total_pages)))
                 imgs = {}
                 rects = {}
                 ai_futs = {}
 
                 for i in batch_indices:
                     page = src_doc[i]
-                    rects[i] = (page.rect.width, page.rect.height)
-                    pix = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False)
+                    pw, ph = page.rect.width, page.rect.height
+                    rects[i] = (pw, ph)
+                    zoom = min(1.15, 800.0 / max(1.0, pw))
+                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
                     im = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
                     del pix
-                    im = normalize_image_memory_safe(im, max_w=920)
+                    im = normalize_image_memory_safe(im, max_w=800)
                     imgs[i] = im
                     ai_futs[i] = pool.submit(detect_and_translate_bubbles, im)
 
@@ -903,7 +920,7 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
                     total_drawn += drawn
 
                     img_buf = io.BytesIO()
-                    im.save(img_buf, format="JPEG", quality=85)
+                    im.save(img_buf, format="JPEG", quality=84)
                     img_bytes = img_buf.getvalue()
 
                     pw, ph = rects[i]
@@ -931,13 +948,13 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
 
 # ===================== 7. TELEGRAM HANDLERLAR =====================
 WELCOME_TEXT = (
-    "👋✨ **Assalomu alaykum! MangaUz v5.2 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
+    "👋✨ **Assalomu alaykum! MangaUz v5.4 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
     "🤖 **Men nima qila olaman?**\n\n"
     "1️⃣ 🔎 **Istalgan Manga, Manhwa va Manhua qidirish:**\n"
     "   • Botga asar nomini yozing (🇺🇿 o‘zbekcha, 🇷🇺 ruscha yoki 🇬🇧 inglizcha — farqi yo‘q!).\n"
     "   • Men sizga asarning **asl nomi** bilan birga **🇺🇿 O‘zbekcha nomini** va mazmunini ko‘rsataman.\n"
     "   • Kerakli bobni tanlasangiz, barcha pufakchalarni o‘zbek tiliga o‘girib, tayyor **📄 PDF kitob** qilib beraman!\n\n"
-    "2️⃣ 📂 **Tayyor PDF fayllarni o‘zbekchaga tarjima qilish:**\n"
+    f"2️⃣ 📂 **Tayyor PDF fayllarni o‘zbekchaga tarjima qilish ({MAX_PAGES} varoqgacha):**\n"
     "   • Qo‘lingizda ruscha, inglizcha, yaponcha, koreyscha yoki xitoycha manga/manhwa **PDF fayli** bormi?\n"
     "   • Shunchaki shu chatga PDF faylni tashlang — men har bir varoqdagi eski yozuvlarni izsiz tozalab, o‘rniga komiks shriftda **🇺🇿 O‘zbekcha tarjimasini** yozib qaytaraman! 🎨✨\n\n"
     "3️⃣ 🌍 **Barcha tillarni qo‘llab-quvvatlash:**\n"
@@ -953,11 +970,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📘 **MangaUz v5.2 — Foydalanish bo‘yicha qo‘llanma** 🧭\n\n"
+        f"📘 **MangaUz v5.4 — Foydalanish bo‘yicha qo‘llanma ({MAX_PAGES} varoqgacha)** 🧭\n\n"
         "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
         "Chatga istagan asar nomini yozing. Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
         "🔹 **2-usul: PDF fayl yuborish** 📎\n"
-        "Agar biror mashhur asar mualliflik huquqi sababli bazada yopiq bo‘lsa, uning PDF faylini boshqa kanaldan yuklab botga yuboring — "
+        f"Agar biror mashhur asar mualliflik huquqi sababli bazada yopiq bo‘lsa, uning PDF faylini ({MAX_PAGES} varoqgacha) boshqa kanaldan yuklab botga yuboring — "
         "bot uni ham 100% o‘zbek tiliga o‘girib beradi! 🔄📄\n\n"
         "✨ **Xususiyatlar:**\n"
         "• Eski matnlar pufakcha ichidan 100% izsiz o‘chiriladi 🧹\n"
@@ -976,7 +993,7 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
             None,
         )
         await msg.edit_text(
-            f"✅ Versiya: MangaUz v5.2 (4x Ko‘p-modelli zaxira + Tezkor tozalash)\n"
+            f"✅ Versiya: MangaUz v5.4 (4x Parallel + {MAX_PAGES} varoqgacha)\n"
             f"✅ Faol Gemini model: {active_model} -> {(resp.text or '').strip()} 🚀\n"
             f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
@@ -1144,7 +1161,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         def on_progress(idx: int, total: int):
             now = time.time()
-            if idx == 0 or (now - last_edit[0]) >= 2.5 or idx == total - 1:
+            if idx == 0 or (now - last_edit[0]) >= 2.0 or idx == total - 1:
                 last_edit[0] = now
                 asyncio.run_coroutine_threadsafe(
                     safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx + 1} / {total} varoq"),
@@ -1207,7 +1224,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     def on_progress(idx: int, total: int):
         now = time.time()
-        if idx == 0 or (now - last_edit[0]) >= 2.5 or idx == total - 1:
+        if idx == 0 or (now - last_edit[0]) >= 2.0 or idx == total - 1:
             last_edit[0] = now
             asyncio.run_coroutine_threadsafe(
                 safe_edit(f"🎨 O‘zbek tiliga tarjima qilinmoqda...\n📊 Tayyor: {idx + 1} / {total} varoq"),
@@ -1223,7 +1240,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gc.collect()
 
         if not pdf_path or (total_drawn == 0 and api_error):
-            await safe_edit(f"⚠️ Gemini API xatosi:\n{(api_error or 'Noma’lum xato')[:300]}")
+            await safe_edit(f"⚠️ Xatolik:\n{(api_error or 'Noma’lum xato')[:300]}")
             return
 
         await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! Fayl yuborilmoqda... 📤")
@@ -1254,7 +1271,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    logger.info("MangaUz v5.2 ishga tushdi!")
+    logger.info("MangaUz v5.4 ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
 
 
