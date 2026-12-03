@@ -66,7 +66,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"MangaUz v5.4 Fast 50-Page AI Bot is Live!")
+        self.wfile.write(b"MangaUz v5.5 RAM-Safe 50-Page Bot is Live!")
 
     def do_HEAD(self):
         self.send_response(200)
@@ -122,7 +122,6 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 # ===================== 4. GEMINI + MANGADEX =====================
-# Eng kuchli va eng tezkor modellar tartiblangan (bittasi limitga tushsa keyingisiga o'tadi)
 MODELS = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
@@ -131,11 +130,11 @@ MODELS = [
 ]
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=20_000),
+    http_options=types.HttpOptions(timeout=25_000),
 )
 
 MANGADEX_API = "https://api.mangadex.org"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.4"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.5"}
 
 SEARCH_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
@@ -467,54 +466,51 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
     )
     last_err = None
     for model_name in MODELS:
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[img, prompt],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=list[SpeechBubble],
-                        temperature=0.05,
-                    ),
-                )
-                raw = (response.text or "[]").strip()
-                data = json.loads(raw)
-                if isinstance(data, list):
-                    valid = []
-                    for item in data:
-                        if not isinstance(item, dict):
-                            continue
-                        ymin = int(item.get("ymin", 0))
-                        xmin = int(item.get("xmin", 0))
-                        ymax = int(item.get("ymax", 0))
-                        xmax = int(item.get("xmax", 0))
-                        tymin = int(item.get("tymin", ymin))
-                        txmin = int(item.get("txmin", xmin))
-                        tymax = int(item.get("tymax", ymax))
-                        txmax = int(item.get("txmax", xmax))
-                        uz = str(item.get("uz", "")).strip().upper()
-                        if ymin > ymax:
-                            ymin, ymax = ymax, ymin
-                        if xmin > xmax:
-                            xmin, xmax = xmax, xmin
-                        if tymin > tymax:
-                            tymin, tymax = tymax, tymin
-                        if txmin > txmax:
-                            txmin, txmax = txmax, txmin
-                        if uz and (ymax - ymin) >= 6 and (xmax - xmin) >= 6:
-                            valid.append({
-                                "ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax,
-                                "tymin": tymin, "txmin": txmin, "tymax": tymax, "txmax": txmax,
-                                "uz": uz,
-                            })
-                    return _merge_overlapping_bubbles(valid), None
-            except Exception as e:
-                last_err = str(e)
-                logger.error(f"Gemini ({model_name}, urinish {attempt + 1}) xatosi: {e}")
-                if any(code in last_err for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
-                    break
-                time.sleep(0.25)
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[img, prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=list[SpeechBubble],
+                    temperature=0.05,
+                ),
+            )
+            raw = (response.text or "[]").strip()
+            data = json.loads(raw)
+            if isinstance(data, list):
+                valid = []
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    ymin = int(item.get("ymin", 0))
+                    xmin = int(item.get("xmin", 0))
+                    ymax = int(item.get("ymax", 0))
+                    xmax = int(item.get("xmax", 0))
+                    tymin = int(item.get("tymin", ymin))
+                    txmin = int(item.get("txmin", xmin))
+                    tymax = int(item.get("tymax", ymax))
+                    txmax = int(item.get("txmax", xmax))
+                    uz = str(item.get("uz", "")).strip().upper()
+                    if ymin > ymax:
+                        ymin, ymax = ymax, ymin
+                    if xmin > xmax:
+                        xmin, xmax = xmax, xmin
+                    if tymin > tymax:
+                        tymin, tymax = tymax, tymin
+                    if txmin > txmax:
+                        txmin, txmax = txmax, txmin
+                    if uz and (ymax - ymin) >= 6 and (xmax - xmin) >= 6:
+                        valid.append({
+                            "ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax,
+                            "tymin": tymin, "txmin": txmin, "tymax": tymax, "txmax": txmax,
+                            "uz": uz,
+                        })
+                return _merge_overlapping_bubbles(valid), None
+        except Exception as e:
+            last_err = str(e)
+            logger.error(f"Gemini ({model_name}) xatosi: {e}")
+            continue
     return [], last_err
 
 
@@ -784,7 +780,7 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     return drawn_count
 
 
-def normalize_image_memory_safe(img: Image.Image, max_w: int = 800, max_h: int = 2600) -> Image.Image:
+def normalize_image_memory_safe(img: Image.Image, max_w: int = 680, max_h: int = 2400) -> Image.Image:
     w, h = img.size
     scale = 1.0
     if w > max_w:
@@ -817,45 +813,34 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
     processed = 0
 
     try:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for batch_start in range(0, total_pages, 4):
-                batch_indices = list(range(batch_start, min(batch_start + 4, total_pages)))
-                dl_futs = {i: pool.submit(_download_one_url, urls[i]) for i in batch_indices}
+        for i, url in enumerate(urls):
+            progress_cb(i, total_pages)
+            raw_bytes = _download_one_url(url)
+            if not raw_bytes:
+                continue
 
-                imgs = {}
-                ai_futs = {}
-                for i in batch_indices:
-                    raw_bytes = dl_futs[i].result()
-                    if raw_bytes:
-                        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                        im = normalize_image_memory_safe(im, max_w=800)
-                        imgs[i] = im
-                        ai_futs[i] = pool.submit(detect_and_translate_bubbles, im)
+            im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            del raw_bytes
+            im = normalize_image_memory_safe(im, max_w=680)
 
-                for i in batch_indices:
-                    progress_cb(i, total_pages)
-                    if i not in imgs:
-                        continue
-                    im = imgs[i]
-                    bubbles, err = ai_futs[i].result()
-                    if err and not bubbles:
-                        api_error = err
+            bubbles, err = detect_and_translate_bubbles(im)
+            if err and not bubbles:
+                api_error = err
 
-                    drawn = render_translated_page(im, bubbles)
-                    total_drawn += drawn
-                    w, h = im.size
+            drawn = render_translated_page(im, bubbles)
+            total_drawn += drawn
+            w, h = im.size
 
-                    img_buf = io.BytesIO()
-                    im.save(img_buf, format="JPEG", quality=84)
-                    img_bytes = img_buf.getvalue()
+            img_buf = io.BytesIO()
+            im.save(img_buf, format="JPEG", quality=82)
+            img_bytes = img_buf.getvalue()
 
-                    new_page = out_doc.new_page(width=w, height=h)
-                    new_page.insert_image(new_page.rect, stream=img_bytes)
-                    processed += 1
+            new_page = out_doc.new_page(width=w, height=h)
+            new_page.insert_image(new_page.rect, stream=img_bytes)
+            processed += 1
 
-                    del im, img_buf, img_bytes
-                imgs.clear()
-                gc.collect()
+            del im, img_buf, img_bytes, bubbles
+            gc.collect()
 
         if processed == 0:
             out_doc.close()
@@ -890,46 +875,32 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     api_error = None
 
     try:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for batch_start in range(0, total_pages, 4):
-                batch_indices = list(range(batch_start, min(batch_start + 4, total_pages)))
-                imgs = {}
-                rects = {}
-                ai_futs = {}
+        for i in range(total_pages):
+            progress_cb(i, total_pages)
+            page = src_doc[i]
+            pw, ph = page.rect.width, page.rect.height
+            zoom = min(1.0, 680.0 / max(1.0, pw))
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            im = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+            del pix
+            im = normalize_image_memory_safe(im, max_w=680)
 
-                for i in batch_indices:
-                    page = src_doc[i]
-                    pw, ph = page.rect.width, page.rect.height
-                    rects[i] = (pw, ph)
-                    zoom = min(1.15, 800.0 / max(1.0, pw))
-                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-                    im = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
-                    del pix
-                    im = normalize_image_memory_safe(im, max_w=800)
-                    imgs[i] = im
-                    ai_futs[i] = pool.submit(detect_and_translate_bubbles, im)
+            bubbles, err = detect_and_translate_bubbles(im)
+            if err and not bubbles:
+                api_error = err
 
-                for i in batch_indices:
-                    progress_cb(i, total_pages)
-                    im = imgs[i]
-                    bubbles, err = ai_futs[i].result()
-                    if err and not bubbles:
-                        api_error = err
+            drawn = render_translated_page(im, bubbles)
+            total_drawn += drawn
 
-                    drawn = render_translated_page(im, bubbles)
-                    total_drawn += drawn
+            img_buf = io.BytesIO()
+            im.save(img_buf, format="JPEG", quality=82)
+            img_bytes = img_buf.getvalue()
 
-                    img_buf = io.BytesIO()
-                    im.save(img_buf, format="JPEG", quality=84)
-                    img_bytes = img_buf.getvalue()
+            new_page = out_doc.new_page(width=pw, height=ph)
+            new_page.insert_image(new_page.rect, stream=img_bytes)
 
-                    pw, ph = rects[i]
-                    new_page = out_doc.new_page(width=pw, height=ph)
-                    new_page.insert_image(new_page.rect, stream=img_bytes)
-
-                    del im, img_buf, img_bytes
-                imgs.clear()
-                gc.collect()
+            del im, img_buf, img_bytes, bubbles
+            gc.collect()
 
         out_doc.save(pdf_path, garbage=3, deflate=True)
         out_doc.close()
@@ -948,7 +919,7 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
 
 # ===================== 7. TELEGRAM HANDLERLAR =====================
 WELCOME_TEXT = (
-    "👋✨ **Assalomu alaykum! MangaUz v5.4 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
+    "👋✨ **Assalomu alaykum! MangaUz v5.5 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
     "🤖 **Men nima qila olaman?**\n\n"
     "1️⃣ 🔎 **Istalgan Manga, Manhwa va Manhua qidirish:**\n"
     "   • Botga asar nomini yozing (🇺🇿 o‘zbekcha, 🇷🇺 ruscha yoki 🇬🇧 inglizcha — farqi yo‘q!).\n"
@@ -970,7 +941,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"📘 **MangaUz v5.4 — Foydalanish bo‘yicha qo‘llanma ({MAX_PAGES} varoqgacha)** 🧭\n\n"
+        f"📘 **MangaUz v5.5 — Foydalanish bo‘yicha qo‘llanma ({MAX_PAGES} varoqgacha)** 🧭\n\n"
         "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
         "Chatga istagan asar nomini yozing. Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
         "🔹 **2-usul: PDF fayl yuborish** 📎\n"
@@ -993,7 +964,7 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
             None,
         )
         await msg.edit_text(
-            f"✅ Versiya: MangaUz v5.4 (4x Parallel + {MAX_PAGES} varoqgacha)\n"
+            f"✅ Versiya: MangaUz v5.5 (RAM-Safe + {MAX_PAGES} varoqgacha)\n"
             f"✅ Faol Gemini model: {active_model} -> {(resp.text or '').strip()} 🚀\n"
             f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
@@ -1271,7 +1242,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    logger.info("MangaUz v5.4 ishga tushdi!")
+    logger.info("MangaUz v5.5 ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
 
 
