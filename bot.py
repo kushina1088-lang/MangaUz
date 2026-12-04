@@ -10,7 +10,7 @@ import tempfile
 import threading
 import urllib.request
 from pathlib import Path
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
@@ -37,6 +37,10 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_PAGES = 50
+MAX_PDF_BYTES = 20 * 1024 * 1024
+CHAPTER_PAGE_SIZE = 20
+MAX_SEARCH_CACHE = 500
+MAX_CHAPTER_CACHE = 1000
 
 
 # ===================== 1. TOKEN VA MUHIT =====================
@@ -136,8 +140,15 @@ client = genai.Client(
 MANGADEX_API = "https://api.mangadex.org"
 HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.5"}
 
-SEARCH_CACHE: dict[str, dict] = {}
-CHAPTER_CACHE: dict[str, dict] = {}
+SEARCH_CACHE: OrderedDict[str, dict] = OrderedDict()
+CHAPTER_CACHE: OrderedDict[str, dict] = OrderedDict()
+
+
+def cache_put(cache: OrderedDict[str, dict], key: str, value: dict, limit: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
 
 
 class SpeechBubble(BaseModel):
@@ -214,7 +225,7 @@ def _fetch_mangadex_query(q: str) -> list[dict]:
                 "title": q,
                 "limit": 8,
                 "includes[]": ["cover_art"],
-                "contentRating[]": ["safe", "suggestive", "erotica"],
+                "contentRating[]": ["safe"],
                 "order[relevance]": "desc",
             },
             headers=HTTP_HEADERS,
@@ -253,7 +264,7 @@ def translate_titles_fast(items: list[dict]) -> None:
         for it in items:
             if it["id"] in by_id:
                 it["uz_title"] = by_id[it["id"]].strip()
-                SEARCH_CACHE[it["id"]] = it
+                cache_put(SEARCH_CACHE, it["id"], it, MAX_SEARCH_CACHE)
     except Exception as e:
         logger.warning(f"Sarlavhalar tarjimasi xatosi: {e}")
 
@@ -322,7 +333,7 @@ def search_manga_unified(user_query: str) -> list[dict]:
             "year": year,
             "cover": cover_url,
         }
-        SEARCH_CACHE[mid] = entry
+        cache_put(SEARCH_CACHE, mid, entry, MAX_SEARCH_CACHE)
         results.append(entry)
 
     translate_titles_fast(results)
@@ -330,13 +341,13 @@ def search_manga_unified(user_query: str) -> list[dict]:
 
 
 def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]:
-    for langs in (["ru", "en"], ["en"], ["ru"], None):
+    for langs in (["ru", "en", "ja"], ["en", "ru"], ["ja"], None):
         try:
             params = {
-                "order[chapter]": "asc",
-                "limit": 20,
+                "order[chapter]": "desc",
+                "limit": CHAPTER_PAGE_SIZE,
                 "offset": offset,
-                "contentRating[]": ["safe", "suggestive", "erotica"],
+                "contentRating[]": ["safe"],
                 "includeExternalUrl": 0,
             }
             if langs:
@@ -382,9 +393,9 @@ def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]
                     "lang": lang.upper(),
                     "pages": pages_cnt,
                 }
-                CHAPTER_CACHE[cid] = info
+                cache_put(CHAPTER_CACHE, cid, info, MAX_CHAPTER_CACHE)
                 chapters.append(info)
-                if len(chapters) >= 12:
+                if len(chapters) >= CHAPTER_PAGE_SIZE:
                     break
             if chapters:
                 return chapters, total
@@ -405,7 +416,7 @@ def get_chapter_page_urls(chapter_id: str) -> list[str]:
     ch_hash = data["chapter"]["hash"]
     files = data["chapter"].get("dataSaver") or data["chapter"].get("data") or []
     folder = "data-saver" if data["chapter"].get("dataSaver") else "data"
-    return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files][:MAX_PAGES]
+    return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files]
 
 
 # ===================== 5. TEZKOR 2-BOSQICHLI AI TAHLIL =====================
@@ -803,7 +814,6 @@ def _download_one_url(url: str) -> bytes | None:
 
 
 def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | None, int, int, str | None]:
-    urls = urls[:MAX_PAGES]
     total_pages = len(urls)
     work_dir = tempfile.mkdtemp(prefix="mangauz_ch_")
     pdf_path = os.path.join(work_dir, "result.pdf")
@@ -817,7 +827,7 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
             progress_cb(i, total_pages)
             raw_bytes = _download_one_url(url)
             if not raw_bytes:
-                continue
+                raise RuntimeError(f"{i + 1}/{total_pages}-sahifa yuklanmadi; to‘liq PDF tayyorlab bo‘lmadi.")
 
             im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
             del raw_bytes
@@ -945,8 +955,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
         "Chatga istagan asar nomini yozing. Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
         "🔹 **2-usul: PDF fayl yuborish** 📎\n"
-        f"Agar biror mashhur asar mualliflik huquqi sababli bazada yopiq bo‘lsa, uning PDF faylini ({MAX_PAGES} varoqgacha) boshqa kanaldan yuklab botga yuboring — "
-        "bot uni ham 100% o‘zbek tiliga o‘girib beradi! 🔄📄\n\n"
+        f"Agar tarjima qilishga ruxsatingiz bor PDF bo‘lsa ({MAX_PAGES} varoqgacha), botga yuboring — "
+        "u mavjud sahifalarni o‘zbekchaga tarjima qiladi. Natijani tekshirib chiqing. 🔄📄\n\n"
         "✨ **Xususiyatlar:**\n"
         "• Eski matnlar pufakcha ichidan 100% izsiz o‘chiriladi 🧹\n"
         "• Kiyim va fon yozuvlariga tegilmaydi 👕🚫\n"
@@ -970,8 +980,7 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         await msg.edit_text(
-            f"❌ Hozirgi API kalitning barcha modellari kvotasi tugagan (429).\n"
-            f"💡 Yechim: Google AI Studio'da yangi loyihada API key yaratib Render'ga qo'ying.\n\n"
+            f"❌ Gemini API so‘rovi bajarilmadi.\n"
             f"Xato: {str(e)[:220]}"
         )
 
@@ -1026,7 +1035,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not info.get("uz_desc") and info.get("desc"):
             info["uz_desc"] = await asyncio.to_thread(translate_single_description, info["desc"])
-            SEARCH_CACHE[manga_id] = info
+            cache_put(SEARCH_CACHE, manga_id, info, MAX_SEARCH_CACHE)
         uz_desc = info.get("uz_desc") or info.get("desc") or ""
 
         if not chapters:
@@ -1048,8 +1057,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if row:
             buttons.append(row)
 
-        if total > 12:
-            buttons.append([InlineKeyboardButton("Keyingi boblar ➡️", callback_data=f"page:{manga_id}:12")])
+        if total > CHAPTER_PAGE_SIZE:
+            buttons.append([InlineKeyboardButton("Keyingi boblar ➡️", callback_data=f"page:{manga_id}:{CHAPTER_PAGE_SIZE}")])
 
         caption = (
             f"📖 Asl nomi: {orig_title} ({info['year']})\n"
@@ -1092,10 +1101,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append(row)
 
         nav = []
-        if offset >= 12:
-            nav.append(InlineKeyboardButton("⬅️ Oldingi", callback_data=f"page:{manga_id}:{offset - 12}"))
-        if offset + 12 < total:
-            nav.append(InlineKeyboardButton("Keyingi ➡️", callback_data=f"page:{manga_id}:{offset + 12}"))
+        if offset >= CHAPTER_PAGE_SIZE:
+            nav.append(InlineKeyboardButton("⬅️ Oldingi", callback_data=f"page:{manga_id}:{offset - CHAPTER_PAGE_SIZE}"))
+        if offset + CHAPTER_PAGE_SIZE < total:
+            nav.append(InlineKeyboardButton("Keyingi ➡️", callback_data=f"page:{manga_id}:{offset + CHAPTER_PAGE_SIZE}"))
         if nav:
             buttons.append(nav)
 
@@ -1119,6 +1128,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not urls:
             await status_msg.edit_text("❌ Sahifalar topilmadi.")
+            return
+        if len(urls) > MAX_PAGES:
+            await status_msg.edit_text(
+                f"❌ Bobda {len(urls)} sahifa bor. Hozirgi limit {MAX_PAGES} sahifa; bob to‘liq tarjima qilinmaydi."
+            )
             return
 
         loop = asyncio.get_running_loop()
@@ -1144,8 +1158,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pdf_path, total_pages, total_drawn, api_error = await asyncio.to_thread(
                 urls_to_translated_pdf_disk, urls, on_progress
             )
-            if not pdf_path or (total_drawn == 0 and api_error):
-                await safe_edit(f"⚠️ Xatolik yuz berdi:\n{(api_error or 'Noma’lum xato')[:300]}")
+            if not pdf_path or api_error or total_drawn == 0:
+                error_text = api_error or "Bob sahifalarida tarjima qilinadigan matn topilmadi."
+                await safe_edit(f"⚠️ Tarjima yakunlanmadi:\n{error_text[:300]}")
                 return
 
             await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! PDF yuborilmoqda... 📤")
@@ -1172,6 +1187,11 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     if not doc or not (doc.file_name or "").lower().endswith(".pdf"):
         await update.message.reply_text("📎 Iltimos, PDF fayl yoki manga/manhwa nomini yuboring.")
+        return
+    if doc.file_size is not None and doc.file_size > MAX_PDF_BYTES:
+        await update.message.reply_text(
+            f"❌ PDF hajmi katta. Hozirgi limit {MAX_PDF_BYTES // (1024 * 1024)} MB."
+        )
         return
 
     status_msg = await update.message.reply_text("📥 PDF fayl yuklab olinmoqda... ⚡")
@@ -1210,8 +1230,9 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         del pdf_bytes
         gc.collect()
 
-        if not pdf_path or (total_drawn == 0 and api_error):
-            await safe_edit(f"⚠️ Xatolik:\n{(api_error or 'Noma’lum xato')[:300]}")
+        if not pdf_path or api_error or total_drawn == 0:
+            error_text = api_error or "PDF sahifalarida tarjima qilinadigan matn topilmadi."
+            await safe_edit(f"⚠️ Tarjima yakunlanmadi:\n{error_text[:300]}")
             return
 
         await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! Fayl yuborilmoqda... 📤")
