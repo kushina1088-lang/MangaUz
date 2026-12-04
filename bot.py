@@ -684,10 +684,7 @@ def wrap_text_proportional(
         if current:
             lines.append(current)
 
-        line_h = max(
-            font.size,
-            max((draw.textbbox((0, 0), line, font=font)[3] - draw.textbbox((0, 0), line, font=font)[1] for line in lines), default=font.size),
-        ) + 2
+        line_h = int(font.size * 1.15)
         return lines, line_h
 
     for size in range(start_size, 5, -1):
@@ -887,8 +884,9 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
             if err and not bubbles:
                 api_error = err
 
-            drawn = render_translated_page(im, bubbles)
+            drawn, overflowed = render_translated_page(im, bubbles)
             total_drawn += drawn
+            overflow_count += overflowed
 
             img_buf = io.BytesIO()
             im.save(img_buf, format="JPEG", quality=82)
