@@ -472,8 +472,10 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
         "3. Har bir pufakcha uchun 2 xil koordinata ber (0..1000):\n"
         "   - (ymin, xmin, ymax, xmax): butun pufakcha/ramkaning ichki chegarasi;\n"
         "   - (tymin, txmin, tymax, txmax): o'sha pufakcha ichidagi ESKI HARFLAR egallab turgan aniq to'rtburchak hudud (barcha qatorlarni to'liq qamrab olsin!).\n"
-        "4. Bitta pufakcha ichidagi barcha qatorlarni BITTA yagona ob'ekt qilib ber (aslo bitta pufakchani 2 ga bo'lma!).\n"
-        "5. 'uz' maydoniga o'zbek tilidagi jonli, adabiy va bexato tarjimani KATTA HARFLARDA (O' va G' bilan) yoz."
+        "4. Sahifani yuqoridan pastga tekshir; har bir pufakcha, fikr buluti va hikoyachi ramkasini qoldirmay ro'yxatga ol.\n"
+        "5. Bitta pufakcha ichidagi barcha qatorlarni BITTA yagona ob'ekt qilib ber. ty/tx koordinatalari eski harflarning barcha qatorlari va belgilarini to'liq qamrasin; qo'shni pufakchalarni aralashtirma.\n"
+        "6. 'uz' maydoniga mazmunni saqlagan, tabiiy va lo'nda o'zbekcha tarjima yoz; izoh yoki yangi gap qo'shma, KATTA HARFLARDA ber.\n"
+        "7. Javobdan oldin sahifani yana tekshir: tarjimasiz qolgan dialog pufakchasi yoki ramka bo'lmasin."
     )
     last_err = None
     for model_name in MODELS:
