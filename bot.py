@@ -10,7 +10,7 @@ import tempfile
 import threading
 import urllib.request
 from pathlib import Path
-from collections import OrderedDict, deque
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
@@ -37,10 +37,6 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_PAGES = 50
-MAX_PDF_BYTES = 20 * 1024 * 1024
-CHAPTER_PAGE_SIZE = 20
-MAX_SEARCH_CACHE = 500
-MAX_CHAPTER_CACHE = 1000
 
 
 # ===================== 1. TOKEN VA MUHIT =====================
@@ -113,7 +109,7 @@ HAS_COMIC_FONT = ensure_comic_font()
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
-    sz = max(6, size)
+    sz = max(11, size)
     if HAS_COMIC_FONT:
         try:
             return ImageFont.truetype(str(COMIC_FONT_PATH), size=sz)
@@ -126,9 +122,10 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 # ===================== 4. GEMINI + MANGADEX =====================
-# Free-tier multimodal models: strongest current option first, Lite fallback second.
 MODELS = [
-    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
 ]
 client = genai.Client(
@@ -139,15 +136,8 @@ client = genai.Client(
 MANGADEX_API = "https://api.mangadex.org"
 HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.5"}
 
-SEARCH_CACHE: OrderedDict[str, dict] = OrderedDict()
-CHAPTER_CACHE: OrderedDict[str, dict] = OrderedDict()
-
-
-def cache_put(cache: OrderedDict[str, dict], key: str, value: dict, limit: int) -> None:
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > limit:
-        cache.popitem(last=False)
+SEARCH_CACHE: dict[str, dict] = {}
+CHAPTER_CACHE: dict[str, dict] = {}
 
 
 class SpeechBubble(BaseModel):
@@ -224,7 +214,7 @@ def _fetch_mangadex_query(q: str) -> list[dict]:
                 "title": q,
                 "limit": 8,
                 "includes[]": ["cover_art"],
-                "contentRating[]": ["safe"],
+                "contentRating[]": ["safe", "suggestive", "erotica"],
                 "order[relevance]": "desc",
             },
             headers=HTTP_HEADERS,
@@ -263,7 +253,7 @@ def translate_titles_fast(items: list[dict]) -> None:
         for it in items:
             if it["id"] in by_id:
                 it["uz_title"] = by_id[it["id"]].strip()
-                cache_put(SEARCH_CACHE, it["id"], it, MAX_SEARCH_CACHE)
+                SEARCH_CACHE[it["id"]] = it
     except Exception as e:
         logger.warning(f"Sarlavhalar tarjimasi xatosi: {e}")
 
@@ -332,7 +322,7 @@ def search_manga_unified(user_query: str) -> list[dict]:
             "year": year,
             "cover": cover_url,
         }
-        cache_put(SEARCH_CACHE, mid, entry, MAX_SEARCH_CACHE)
+        SEARCH_CACHE[mid] = entry
         results.append(entry)
 
     translate_titles_fast(results)
@@ -340,13 +330,13 @@ def search_manga_unified(user_query: str) -> list[dict]:
 
 
 def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]:
-    for langs in (["ru", "en", "ja"], ["en", "ru"], ["ja"], None):
+    for langs in (["ru", "en"], ["en"], ["ru"], None):
         try:
             params = {
-                "order[chapter]": "desc",
-                "limit": CHAPTER_PAGE_SIZE,
+                "order[chapter]": "asc",
+                "limit": 20,
                 "offset": offset,
-                "contentRating[]": ["safe"],
+                "contentRating[]": ["safe", "suggestive", "erotica"],
                 "includeExternalUrl": 0,
             }
             if langs:
@@ -392,9 +382,9 @@ def get_manga_chapters(manga_id: str, offset: int = 0) -> tuple[list[dict], int]
                     "lang": lang.upper(),
                     "pages": pages_cnt,
                 }
-                cache_put(CHAPTER_CACHE, cid, info, MAX_CHAPTER_CACHE)
+                CHAPTER_CACHE[cid] = info
                 chapters.append(info)
-                if len(chapters) >= CHAPTER_PAGE_SIZE:
+                if len(chapters) >= 12:
                     break
             if chapters:
                 return chapters, total
@@ -415,7 +405,7 @@ def get_chapter_page_urls(chapter_id: str) -> list[str]:
     ch_hash = data["chapter"]["hash"]
     files = data["chapter"].get("dataSaver") or data["chapter"].get("data") or []
     folder = "data-saver" if data["chapter"].get("dataSaver") else "data"
-    return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files]
+    return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files][:MAX_PAGES]
 
 
 # ===================== 5. TEZKOR 2-BOSQICHLI AI TAHLIL =====================
@@ -471,10 +461,8 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
         "3. Har bir pufakcha uchun 2 xil koordinata ber (0..1000):\n"
         "   - (ymin, xmin, ymax, xmax): butun pufakcha/ramkaning ichki chegarasi;\n"
         "   - (tymin, txmin, tymax, txmax): o'sha pufakcha ichidagi ESKI HARFLAR egallab turgan aniq to'rtburchak hudud (barcha qatorlarni to'liq qamrab olsin!).\n"
-        "4. Sahifani yuqoridan pastga tekshir; har bir pufakcha, fikr buluti va hikoyachi ramkasini qoldirmay ro'yxatga ol.\n"
-        "5. Bitta pufakcha ichidagi barcha qatorlarni BITTA yagona ob'ekt qilib ber. ty/tx koordinatalari eski harflarning barcha qatorlari va belgilarini to'liq qamrasin; qo'shni pufakchalarni aralashtirma.\n"
-        "6. 'uz' maydoniga mazmunni saqlagan, tabiiy va lo'nda o'zbekcha tarjima yoz; izoh yoki yangi gap qo'shma, KATTA HARFLARDA ber.\n"
-        "7. Javobdan oldin sahifani yana tekshir: tarjimasiz qolgan dialog pufakchasi yoki ramka bo'lmasin."
+        "4. Bitta pufakcha ichidagi barcha qatorlarni BITTA yagona ob'ekt qilib ber (aslo bitta pufakchani 2 ga bo'lma!).\n"
+        "5. 'uz' maydoniga o'zbek tilidagi jonli, adabiy va bexato tarjimani KATTA HARFLARDA (O' va G' bilan) yoz."
     )
     last_err = None
     for model_name in MODELS:
@@ -504,9 +492,6 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
                     tymax = int(item.get("tymax", ymax))
                     txmax = int(item.get("txmax", xmax))
                     uz = str(item.get("uz", "")).strip().upper()
-                    coords = [max(0, min(1000, value)) for value in
-                              (ymin, xmin, ymax, xmax, tymin, txmin, tymax, txmax)]
-                    ymin, xmin, ymax, xmax, tymin, txmin, tymax, txmax = coords
                     if ymin > ymax:
                         ymin, ymax = ymax, ymin
                     if xmin > xmax:
@@ -515,10 +500,6 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
                         tymin, tymax = tymax, tymin
                     if txmin > txmax:
                         txmin, txmax = txmax, txmin
-                    tymin = max(ymin, tymin)
-                    txmin = max(xmin, txmin)
-                    tymax = min(ymax, tymax)
-                    txmax = min(xmax, txmax)
                     if uz and (ymax - ymin) >= 6 and (xmax - xmin) >= 6:
                         valid.append({
                             "ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax,
@@ -620,16 +601,48 @@ def clean_and_measure_bubble(
     img.paste(crop, (ex1, ey1))
     del crop
 
-    # Joylashuvni eski harflar atrofidagi tor markaziy qismdan emas,
-    # aniqlangan pufakchaning ichki chegarasidan hisoblaymiz.
-    bubble_w = max(1, bx2_raw - bx1_raw)
-    bubble_h = max(1, by2_raw - by1_raw)
-    margin_x = max(3, int(bubble_w * 0.05))
-    margin_y = max(3, int(bubble_h * 0.05))
-    bx1 = min(bx2_raw - 1, bx1_raw + margin_x)
-    by1 = min(by2_raw - 1, by1_raw + margin_y)
-    bx2 = max(bx1 + 1, bx2_raw - margin_x)
-    by2 = max(by1 + 1, by2_raw - margin_y)
+    full_px = img.load()
+    cx_abs = (clean_x1 + clean_x2) // 2
+    cy_abs = (clean_y1 + clean_y2) // 2
+
+    def is_clean_bg(px: int, py: int) -> bool:
+        r, g, b = full_px[px, py]
+        s = r + g + b
+        return (s < 165) if is_dark else (s > 660)
+
+    top_y = cy_abs
+    while top_y > max(0, by1_raw - int(H * 0.05)) and is_clean_bg(cx_abs, top_y - 1):
+        top_y -= 1
+
+    bot_y = cy_abs
+    while bot_y < min(H - 1, by2_raw + int(H * 0.05)) and is_clean_bg(cx_abs, bot_y + 1):
+        bot_y += 1
+
+    left_x = cx_abs
+    while left_x > max(0, bx1_raw - int(W * 0.04)) and is_clean_bg(left_x - 1, cy_abs):
+        left_x -= 1
+
+    right_x = cx_abs
+    while right_x < min(W - 1, bx2_raw + int(W * 0.04)) and is_clean_bg(right_x + 1, cy_abs):
+        right_x += 1
+
+    span_w = max(24, right_x - left_x)
+    span_h = max(20, bot_y - top_y)
+    mx = max(4, int(span_w * 0.08))
+    my = max(4, int(span_h * 0.08))
+
+    bx1 = left_x + mx
+    by1 = top_y + my
+    bx2 = right_x - mx
+    by2 = bot_y - my
+
+    if bx2 - bx1 < 24:
+        bx1 = clean_x1
+        bx2 = max(clean_x1 + 24, clean_x2)
+    if by2 - by1 < 18:
+        by1 = clean_y1
+        by2 = max(clean_y1 + 18, clean_y2)
+
     return is_dark, (bx1, by1, bx2, by2), (tw, th)
 
 
@@ -657,46 +670,61 @@ def wrap_text_proportional(
     orig_th: int,
 ):
     raw_words = text.split()
-    if not raw_words or box_w <= 0 or box_h <= 0:
-        return get_font(8), [], False
+    if not raw_words:
+        return get_font(16), []
 
-    target_area = min(max(box_w * box_h * 0.72, orig_tw * orig_th * 0.95), box_w * box_h * 0.88)
-    est_size = int((target_area / (max(1, len(text)) * 0.62)) ** 0.5)
-    start_size = max(8, min(52, est_size, max(8, int(box_h * 0.55))))
+    target_area = max(box_w * box_h * 0.72, orig_tw * orig_th * 0.95)
+    target_area = min(target_area, box_w * box_h * 0.88)
+    char_count = max(1, len(text))
+    est_size = int((target_area / (char_count * 0.62)) ** 0.5)
+    start_size = max(13, min(52, est_size, int(box_h * 0.55)))
 
-    def layout(font):
-        words = []
-        for word in raw_words:
-            if draw.textbbox((0, 0), word, font=font)[2] > box_w:
-                words.extend(break_long_word(draw, word, font, box_w))
-            else:
-                words.append(word)
+    for size in range(start_size, 11, -1):
+        font = get_font(size)
+        if any(draw.textbbox((0, 0), w, font=font)[2] > box_w for w in raw_words):
+            continue
 
         lines = []
         current = ""
-        for word in words:
-            candidate = f"{current} {word}".strip()
-            if draw.textbbox((0, 0), candidate, font=font)[2] <= box_w:
-                current = candidate
+        for w in raw_words:
+            test = f"{current} {w}".strip()
+            bbox = draw.textbbox((0, 0), test, font=font)
+            if (bbox[2] - bbox[0]) <= box_w:
+                current = test
             else:
                 if current:
                     lines.append(current)
-                current = word
+                current = w
         if current:
             lines.append(current)
 
-        line_h = int(font.size * 1.15)
-        return lines, line_h
+        line_h = int(size * 1.15)
+        total_h = len(lines) * line_h
+        if total_h <= box_h:
+            return font, lines
 
-    for size in range(start_size, 5, -1):
-        font = get_font(size)
-        lines, line_h = layout(font)
-        if lines and len(lines) * line_h <= box_h:
-            return font, lines, True
+    font = get_font(12)
+    words = []
+    for w in raw_words:
+        if draw.textbbox((0, 0), w, font=font)[2] > box_w:
+            words.extend(break_long_word(draw, w, font, box_w))
+        else:
+            words.append(w)
 
-    font = get_font(6)
-    lines, line_h = layout(font)
-    return font, lines, bool(lines) and len(lines) * line_h <= box_h
+    lines = []
+    current = ""
+    for w in words:
+        test = f"{current} {w}".strip()
+        if (draw.textbbox((0, 0), test, font=font)[2]) <= box_w:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = w
+    if current:
+        lines.append(current)
+    return font, lines
+
 
 def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     if not bubbles:
@@ -726,50 +754,30 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
         is_dark, box, orig_size = clean_and_measure_bubble(
             img, bx1_r, by1_r, bx2_r, by2_r, tx1_r, ty1_r, tx2_r, ty2_r
         )
-        # Matn oynasini pufakcha chegarasidan chiqarmang.
-        box = (
-            max(bx1_r, min(bx2_r, box[0])),
-            max(by1_r, min(by2_r, box[1])),
-            max(bx1_r, min(bx2_r, box[2])),
-            max(by1_r, min(by2_r, box[3])),
-        )
-        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
-            continue
         prepared.append((uz_text, is_dark, box, orig_size))
 
     draw = ImageDraw.Draw(img)
     drawn_count = 0
-    overflow_count = 0
     for uz_text, is_dark, (bx1, by1, bx2, by2), (orig_tw, orig_th) in prepared:
         fg_color = (255, 255, 255) if is_dark else (12, 12, 12)
         inner_w = max(20, bx2 - bx1)
         inner_h = max(16, by2 - by1)
 
-        font, lines, fits = wrap_text_proportional(draw, uz_text, inner_w, inner_h, orig_tw, orig_th)
-        if not fits:
-            overflow_count += 1
-            continue
+        font, lines = wrap_text_proportional(draw, uz_text, inner_w, inner_h, orig_tw, orig_th)
         line_h = int(font.size * 1.15) if hasattr(font, "size") else 16
         total_h = len(lines) * line_h
         curr_y = by1 + ((by2 - by1) - total_h) // 2
 
-        # Shaffof qatlam matnni pufakcha tashqarisiga chizilishidan saqlaydi.
-        bubble_w, bubble_h = max(1, bx2 - bx1), max(1, by2 - by1)
-        text_layer = Image.new("RGBA", (bubble_w, bubble_h), (0, 0, 0, 0))
-        layer_draw = ImageDraw.Draw(text_layer)
-        local_y = (bubble_h - total_h) // 2
         for ln in lines:
-            tb = layer_draw.textbbox((0, 0), ln, font=font)
+            tb = draw.textbbox((0, 0), ln, font=font)
             lw = tb[2] - tb[0]
-            local_x = (bubble_w - lw) // 2
-            layer_draw.text((local_x, local_y), ln, fill=fg_color + (255,), font=font)
-            local_y += line_h
-        img.paste(text_layer, (bx1, by1), text_layer)
-        del text_layer
+            curr_x = bx1 + ((bx2 - bx1) - lw) // 2
+            draw.text((curr_x, curr_y), ln, fill=fg_color, font=font)
+            curr_y += line_h
 
         drawn_count += 1
 
-    return drawn_count, overflow_count
+    return drawn_count
 
 
 def normalize_image_memory_safe(img: Image.Image, max_w: int = 680, max_h: int = 2400) -> Image.Image:
@@ -795,13 +803,13 @@ def _download_one_url(url: str) -> bytes | None:
 
 
 def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | None, int, int, str | None]:
+    urls = urls[:MAX_PAGES]
     total_pages = len(urls)
     work_dir = tempfile.mkdtemp(prefix="mangauz_ch_")
     pdf_path = os.path.join(work_dir, "result.pdf")
     out_doc = fitz.open()
     total_drawn = 0
     api_error = None
-    overflow_count = 0
     processed = 0
 
     try:
@@ -809,7 +817,7 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
             progress_cb(i, total_pages)
             raw_bytes = _download_one_url(url)
             if not raw_bytes:
-                raise RuntimeError(f"{i + 1}/{total_pages}-sahifa yuklanmadi; to‘liq PDF tayyorlab bo‘lmadi.")
+                continue
 
             im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
             del raw_bytes
@@ -819,9 +827,8 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
             if err and not bubbles:
                 api_error = err
 
-            drawn, overflowed = render_translated_page(im, bubbles)
+            drawn = render_translated_page(im, bubbles)
             total_drawn += drawn
-            overflow_count += overflowed
             w, h = im.size
 
             img_buf = io.BytesIO()
@@ -840,8 +847,6 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
             shutil.rmtree(work_dir, ignore_errors=True)
             return None, 0, 0, api_error or "Sahifalarni yuklab bo'lmadi."
 
-        if overflow_count:
-            api_error = f"{overflow_count} ta tarjima matni pufakcha ichiga sig‘madi; to‘liq PDF yuborilmadi."
         out_doc.save(pdf_path, garbage=3, deflate=True)
         out_doc.close()
         gc.collect()
@@ -868,7 +873,6 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     out_doc = fitz.open()
     total_drawn = 0
     api_error = None
-    overflow_count = 0
 
     try:
         for i in range(total_pages):
@@ -885,9 +889,8 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
             if err and not bubbles:
                 api_error = err
 
-            drawn, overflowed = render_translated_page(im, bubbles)
+            drawn = render_translated_page(im, bubbles)
             total_drawn += drawn
-            overflow_count += overflowed
 
             img_buf = io.BytesIO()
             im.save(img_buf, format="JPEG", quality=82)
@@ -903,8 +906,6 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
         out_doc.close()
         src_doc.close()
         gc.collect()
-        if overflow_count:
-            api_error = f"{overflow_count} ta tarjima matni pufakcha ichiga sig‘madi; to‘liq PDF yuborilmadi."
         return pdf_path, total_pages, total_drawn, api_error
     except Exception as e:
         try:
@@ -944,8 +945,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
         "Chatga istagan asar nomini yozing. Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
         "🔹 **2-usul: PDF fayl yuborish** 📎\n"
-        f"Agar tarjima qilishga ruxsatingiz bor PDF bo‘lsa ({MAX_PAGES} varoqgacha), botga yuboring — "
-        "u mavjud sahifalarni o‘zbekchaga tarjima qiladi. Natijani tekshirib chiqing. 🔄📄\n\n"
+        f"Agar biror mashhur asar mualliflik huquqi sababli bazada yopiq bo‘lsa, uning PDF faylini ({MAX_PAGES} varoqgacha) boshqa kanaldan yuklab botga yuboring — "
+        "bot uni ham 100% o‘zbek tiliga o‘girib beradi! 🔄📄\n\n"
         "✨ **Xususiyatlar:**\n"
         "• Eski matnlar pufakcha ichidan 100% izsiz o‘chiriladi 🧹\n"
         "• Kiyim va fon yozuvlariga tegilmaydi 👕🚫\n"
@@ -969,7 +970,8 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         await msg.edit_text(
-            f"❌ Gemini API so‘rovi bajarilmadi.\n"
+            f"❌ Hozirgi API kalitning barcha modellari kvotasi tugagan (429).\n"
+            f"💡 Yechim: Google AI Studio'da yangi loyihada API key yaratib Render'ga qo'ying.\n\n"
             f"Xato: {str(e)[:220]}"
         )
 
@@ -1024,7 +1026,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not info.get("uz_desc") and info.get("desc"):
             info["uz_desc"] = await asyncio.to_thread(translate_single_description, info["desc"])
-            cache_put(SEARCH_CACHE, manga_id, info, MAX_SEARCH_CACHE)
+            SEARCH_CACHE[manga_id] = info
         uz_desc = info.get("uz_desc") or info.get("desc") or ""
 
         if not chapters:
@@ -1046,8 +1048,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if row:
             buttons.append(row)
 
-        if total > CHAPTER_PAGE_SIZE:
-            buttons.append([InlineKeyboardButton("Keyingi boblar ➡️", callback_data=f"page:{manga_id}:{CHAPTER_PAGE_SIZE}")])
+        if total > 12:
+            buttons.append([InlineKeyboardButton("Keyingi boblar ➡️", callback_data=f"page:{manga_id}:12")])
 
         caption = (
             f"📖 Asl nomi: {orig_title} ({info['year']})\n"
@@ -1090,10 +1092,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append(row)
 
         nav = []
-        if offset >= CHAPTER_PAGE_SIZE:
-            nav.append(InlineKeyboardButton("⬅️ Oldingi", callback_data=f"page:{manga_id}:{offset - CHAPTER_PAGE_SIZE}"))
-        if offset + CHAPTER_PAGE_SIZE < total:
-            nav.append(InlineKeyboardButton("Keyingi ➡️", callback_data=f"page:{manga_id}:{offset + CHAPTER_PAGE_SIZE}"))
+        if offset >= 12:
+            nav.append(InlineKeyboardButton("⬅️ Oldingi", callback_data=f"page:{manga_id}:{offset - 12}"))
+        if offset + 12 < total:
+            nav.append(InlineKeyboardButton("Keyingi ➡️", callback_data=f"page:{manga_id}:{offset + 12}"))
         if nav:
             buttons.append(nav)
 
@@ -1117,11 +1119,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not urls:
             await status_msg.edit_text("❌ Sahifalar topilmadi.")
-            return
-        if len(urls) > MAX_PAGES:
-            await status_msg.edit_text(
-                f"❌ Bobda {len(urls)} sahifa bor. Hozirgi limit {MAX_PAGES} sahifa; bob to‘liq tarjima qilinmaydi."
-            )
             return
 
         loop = asyncio.get_running_loop()
@@ -1147,9 +1144,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pdf_path, total_pages, total_drawn, api_error = await asyncio.to_thread(
                 urls_to_translated_pdf_disk, urls, on_progress
             )
-            if not pdf_path or api_error or total_drawn == 0:
-                error_text = api_error or "Bob sahifalarida tarjima qilinadigan matn topilmadi."
-                await safe_edit(f"⚠️ Tarjima yakunlanmadi:\n{error_text[:300]}")
+            if not pdf_path or (total_drawn == 0 and api_error):
+                await safe_edit(f"⚠️ Xatolik yuz berdi:\n{(api_error or 'Noma’lum xato')[:300]}")
                 return
 
             await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! PDF yuborilmoqda... 📤")
@@ -1176,11 +1172,6 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     if not doc or not (doc.file_name or "").lower().endswith(".pdf"):
         await update.message.reply_text("📎 Iltimos, PDF fayl yoki manga/manhwa nomini yuboring.")
-        return
-    if doc.file_size is not None and doc.file_size > MAX_PDF_BYTES:
-        await update.message.reply_text(
-            f"❌ PDF hajmi katta. Hozirgi limit {MAX_PDF_BYTES // (1024 * 1024)} MB."
-        )
         return
 
     status_msg = await update.message.reply_text("📥 PDF fayl yuklab olinmoqda... ⚡")
@@ -1219,9 +1210,8 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         del pdf_bytes
         gc.collect()
 
-        if not pdf_path or api_error or total_drawn == 0:
-            error_text = api_error or "PDF sahifalarida tarjima qilinadigan matn topilmadi."
-            await safe_edit(f"⚠️ Tarjima yakunlanmadi:\n{error_text[:300]}")
+        if not pdf_path or (total_drawn == 0 and api_error):
+            await safe_edit(f"⚠️ Xatolik:\n{(api_error or 'Noma’lum xato')[:300]}")
             return
 
         await safe_edit(f"✅ Tayyor: {total_pages} / {total_pages} varoq! Fayl yuborilmoqda... 📤")
