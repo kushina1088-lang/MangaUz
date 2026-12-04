@@ -113,7 +113,7 @@ HAS_COMIC_FONT = ensure_comic_font()
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
-    sz = max(11, size)
+    sz = max(8, size)
     if HAS_COMIC_FONT:
         try:
             return ImageFont.truetype(str(COMIC_FONT_PATH), size=sz)
@@ -503,6 +503,9 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
                     tymax = int(item.get("tymax", ymax))
                     txmax = int(item.get("txmax", xmax))
                     uz = str(item.get("uz", "")).strip().upper()
+                    coords = [max(0, min(1000, value)) for value in
+                              (ymin, xmin, ymax, xmax, tymin, txmin, tymax, txmax)]
+                    ymin, xmin, ymax, xmax, tymin, txmin, tymax, txmax = coords
                     if ymin > ymax:
                         ymin, ymax = ymax, ymin
                     if xmin > xmax:
@@ -511,6 +514,10 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
                         tymin, tymax = tymax, tymin
                     if txmin > txmax:
                         txmin, txmax = txmax, txmin
+                    tymin = max(ymin, tymin)
+                    txmin = max(xmin, txmin)
+                    tymax = min(ymax, tymax)
+                    txmax = min(xmax, txmax)
                     if uz and (ymax - ymin) >= 6 and (xmax - xmin) >= 6:
                         valid.append({
                             "ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax,
@@ -690,7 +697,7 @@ def wrap_text_proportional(
     est_size = int((target_area / (char_count * 0.62)) ** 0.5)
     start_size = max(13, min(52, est_size, int(box_h * 0.55)))
 
-    for size in range(start_size, 11, -1):
+    for size in range(start_size, 7, -1):
         font = get_font(size)
         if any(draw.textbbox((0, 0), w, font=font)[2] > box_w for w in raw_words):
             continue
@@ -714,7 +721,7 @@ def wrap_text_proportional(
         if total_h <= box_h:
             return font, lines
 
-    font = get_font(12)
+    font = get_font(8)
     words = []
     for w in raw_words:
         if draw.textbbox((0, 0), w, font=font)[2] > box_w:
@@ -765,6 +772,15 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
         is_dark, box, orig_size = clean_and_measure_bubble(
             img, bx1_r, by1_r, bx2_r, by2_r, tx1_r, ty1_r, tx2_r, ty2_r
         )
+        # Matn oynasini pufakcha chegarasidan chiqarmang.
+        box = (
+            max(bx1_r, min(bx2_r, box[0])),
+            max(by1_r, min(by2_r, box[1])),
+            max(bx1_r, min(bx2_r, box[2])),
+            max(by1_r, min(by2_r, box[3])),
+        )
+        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+            continue
         prepared.append((uz_text, is_dark, box, orig_size))
 
     draw = ImageDraw.Draw(img)
@@ -779,12 +795,19 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
         total_h = len(lines) * line_h
         curr_y = by1 + ((by2 - by1) - total_h) // 2
 
+        # Shaffof qatlam matnni pufakcha tashqarisiga chizilishidan saqlaydi.
+        bubble_w, bubble_h = max(1, bx2 - bx1), max(1, by2 - by1)
+        text_layer = Image.new("RGBA", (bubble_w, bubble_h), (0, 0, 0, 0))
+        layer_draw = ImageDraw.Draw(text_layer)
+        local_y = (bubble_h - total_h) // 2
         for ln in lines:
-            tb = draw.textbbox((0, 0), ln, font=font)
+            tb = layer_draw.textbbox((0, 0), ln, font=font)
             lw = tb[2] - tb[0]
-            curr_x = bx1 + ((bx2 - bx1) - lw) // 2
-            draw.text((curr_x, curr_y), ln, fill=fg_color, font=font)
-            curr_y += line_h
+            local_x = (bubble_w - lw) // 2
+            layer_draw.text((local_x, local_y), ln, fill=fg_color + (255,), font=font)
+            local_y += line_h
+        img.paste(text_layer, (bx1, by1), text_layer)
+        del text_layer
 
         drawn_count += 1
 
