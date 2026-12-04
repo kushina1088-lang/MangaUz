@@ -126,10 +126,9 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 # ===================== 4. GEMINI + MANGADEX =====================
+# Free-tier multimodal models: strongest current option first, Lite fallback second.
 MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3.5-flash",
+    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
 ]
 client = genai.Client(
