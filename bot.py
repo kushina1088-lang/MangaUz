@@ -113,7 +113,7 @@ HAS_COMIC_FONT = ensure_comic_font()
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
-    sz = max(8, size)
+    sz = max(6, size)
     if HAS_COMIC_FONT:
         try:
             return ImageFont.truetype(str(COMIC_FONT_PATH), size=sz)
@@ -619,48 +619,16 @@ def clean_and_measure_bubble(
     img.paste(crop, (ex1, ey1))
     del crop
 
-    full_px = img.load()
-    cx_abs = (clean_x1 + clean_x2) // 2
-    cy_abs = (clean_y1 + clean_y2) // 2
-
-    def is_clean_bg(px: int, py: int) -> bool:
-        r, g, b = full_px[px, py]
-        s = r + g + b
-        return (s < 165) if is_dark else (s > 660)
-
-    top_y = cy_abs
-    while top_y > max(0, by1_raw - int(H * 0.05)) and is_clean_bg(cx_abs, top_y - 1):
-        top_y -= 1
-
-    bot_y = cy_abs
-    while bot_y < min(H - 1, by2_raw + int(H * 0.05)) and is_clean_bg(cx_abs, bot_y + 1):
-        bot_y += 1
-
-    left_x = cx_abs
-    while left_x > max(0, bx1_raw - int(W * 0.04)) and is_clean_bg(left_x - 1, cy_abs):
-        left_x -= 1
-
-    right_x = cx_abs
-    while right_x < min(W - 1, bx2_raw + int(W * 0.04)) and is_clean_bg(right_x + 1, cy_abs):
-        right_x += 1
-
-    span_w = max(24, right_x - left_x)
-    span_h = max(20, bot_y - top_y)
-    mx = max(4, int(span_w * 0.08))
-    my = max(4, int(span_h * 0.08))
-
-    bx1 = left_x + mx
-    by1 = top_y + my
-    bx2 = right_x - mx
-    by2 = bot_y - my
-
-    if bx2 - bx1 < 24:
-        bx1 = clean_x1
-        bx2 = max(clean_x1 + 24, clean_x2)
-    if by2 - by1 < 18:
-        by1 = clean_y1
-        by2 = max(clean_y1 + 18, clean_y2)
-
+    # Joylashuvni eski harflar atrofidagi tor markaziy qismdan emas,
+    # aniqlangan pufakchaning ichki chegarasidan hisoblaymiz.
+    bubble_w = max(1, bx2_raw - bx1_raw)
+    bubble_h = max(1, by2_raw - by1_raw)
+    margin_x = max(3, int(bubble_w * 0.05))
+    margin_y = max(3, int(bubble_h * 0.05))
+    bx1 = min(bx2_raw - 1, bx1_raw + margin_x)
+    by1 = min(by2_raw - 1, by1_raw + margin_y)
+    bx2 = max(bx1 + 1, bx2_raw - margin_x)
+    by2 = max(by1 + 1, by2_raw - margin_y)
     return is_dark, (bx1, by1, bx2, by2), (tw, th)
 
 
@@ -688,61 +656,49 @@ def wrap_text_proportional(
     orig_th: int,
 ):
     raw_words = text.split()
-    if not raw_words:
-        return get_font(16), []
+    if not raw_words or box_w <= 0 or box_h <= 0:
+        return get_font(8), [], False
 
-    target_area = max(box_w * box_h * 0.72, orig_tw * orig_th * 0.95)
-    target_area = min(target_area, box_w * box_h * 0.88)
-    char_count = max(1, len(text))
-    est_size = int((target_area / (char_count * 0.62)) ** 0.5)
-    start_size = max(13, min(52, est_size, int(box_h * 0.55)))
+    target_area = min(max(box_w * box_h * 0.72, orig_tw * orig_th * 0.95), box_w * box_h * 0.88)
+    est_size = int((target_area / (max(1, len(text)) * 0.62)) ** 0.5)
+    start_size = max(8, min(52, est_size, max(8, int(box_h * 0.55))))
 
-    for size in range(start_size, 7, -1):
-        font = get_font(size)
-        if any(draw.textbbox((0, 0), w, font=font)[2] > box_w for w in raw_words):
-            continue
+    def layout(font):
+        words = []
+        for word in raw_words:
+            if draw.textbbox((0, 0), word, font=font)[2] > box_w:
+                words.extend(break_long_word(draw, word, font, box_w))
+            else:
+                words.append(word)
 
         lines = []
         current = ""
-        for w in raw_words:
-            test = f"{current} {w}".strip()
-            bbox = draw.textbbox((0, 0), test, font=font)
-            if (bbox[2] - bbox[0]) <= box_w:
-                current = test
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            if draw.textbbox((0, 0), candidate, font=font)[2] <= box_w:
+                current = candidate
             else:
                 if current:
                     lines.append(current)
-                current = w
+                current = word
         if current:
             lines.append(current)
 
-        line_h = int(size * 1.15)
-        total_h = len(lines) * line_h
-        if total_h <= box_h:
-            return font, lines
+        line_h = max(
+            font.size,
+            max((draw.textbbox((0, 0), line, font=font)[3] - draw.textbbox((0, 0), line, font=font)[1] for line in lines), default=font.size),
+        ) + 2
+        return lines, line_h
 
-    font = get_font(8)
-    words = []
-    for w in raw_words:
-        if draw.textbbox((0, 0), w, font=font)[2] > box_w:
-            words.extend(break_long_word(draw, w, font, box_w))
-        else:
-            words.append(w)
+    for size in range(start_size, 5, -1):
+        font = get_font(size)
+        lines, line_h = layout(font)
+        if lines and len(lines) * line_h <= box_h:
+            return font, lines, True
 
-    lines = []
-    current = ""
-    for w in words:
-        test = f"{current} {w}".strip()
-        if (draw.textbbox((0, 0), test, font=font)[2]) <= box_w:
-            current = test
-        else:
-            if current:
-                lines.append(current)
-            current = w
-    if current:
-        lines.append(current)
-    return font, lines
-
+    font = get_font(6)
+    lines, line_h = layout(font)
+    return font, lines, bool(lines) and len(lines) * line_h <= box_h
 
 def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     if not bubbles:
@@ -785,12 +741,16 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
 
     draw = ImageDraw.Draw(img)
     drawn_count = 0
+    overflow_count = 0
     for uz_text, is_dark, (bx1, by1, bx2, by2), (orig_tw, orig_th) in prepared:
         fg_color = (255, 255, 255) if is_dark else (12, 12, 12)
         inner_w = max(20, bx2 - bx1)
         inner_h = max(16, by2 - by1)
 
-        font, lines = wrap_text_proportional(draw, uz_text, inner_w, inner_h, orig_tw, orig_th)
+        font, lines, fits = wrap_text_proportional(draw, uz_text, inner_w, inner_h, orig_tw, orig_th)
+        if not fits:
+            overflow_count += 1
+            continue
         line_h = int(font.size * 1.15) if hasattr(font, "size") else 16
         total_h = len(lines) * line_h
         curr_y = by1 + ((by2 - by1) - total_h) // 2
@@ -811,7 +771,7 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
 
         drawn_count += 1
 
-    return drawn_count
+    return drawn_count, overflow_count
 
 
 def normalize_image_memory_safe(img: Image.Image, max_w: int = 680, max_h: int = 2400) -> Image.Image:
@@ -843,6 +803,7 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
     out_doc = fitz.open()
     total_drawn = 0
     api_error = None
+    overflow_count = 0
     processed = 0
 
     try:
@@ -860,8 +821,9 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
             if err and not bubbles:
                 api_error = err
 
-            drawn = render_translated_page(im, bubbles)
+            drawn, overflowed = render_translated_page(im, bubbles)
             total_drawn += drawn
+            overflow_count += overflowed
             w, h = im.size
 
             img_buf = io.BytesIO()
@@ -880,6 +842,8 @@ def urls_to_translated_pdf_disk(urls: list[str], progress_cb) -> tuple[str | Non
             shutil.rmtree(work_dir, ignore_errors=True)
             return None, 0, 0, api_error or "Sahifalarni yuklab bo'lmadi."
 
+        if overflow_count:
+            api_error = f"{overflow_count} ta tarjima matni pufakcha ichiga sig‘madi; to‘liq PDF yuborilmadi."
         out_doc.save(pdf_path, garbage=3, deflate=True)
         out_doc.close()
         gc.collect()
@@ -906,6 +870,7 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     out_doc = fitz.open()
     total_drawn = 0
     api_error = None
+    overflow_count = 0
 
     try:
         for i in range(total_pages):
@@ -939,6 +904,8 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
         out_doc.close()
         src_doc.close()
         gc.collect()
+        if overflow_count:
+            api_error = f"{overflow_count} ta tarjima matni pufakcha ichiga sig‘madi; to‘liq PDF yuborilmadi."
         return pdf_path, total_pages, total_drawn, api_error
     except Exception as e:
         try:
