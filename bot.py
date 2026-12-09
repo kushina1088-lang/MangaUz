@@ -10,7 +10,6 @@ import tempfile
 import threading
 import urllib.request
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 import cv2
@@ -36,7 +35,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_PAGES = 50
-PARALLEL_WORKERS = 3
+PARALLEL_WORKERS = 1  # Render 512MB RAM uchun eng xavfsiz rejim
 
 
 # ===================== 1. TOKEN VA MUHIT =====================
@@ -128,7 +127,7 @@ MODELS = [
 ]
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=30_000),
+    http_options=types.HttpOptions(timeout=60_000),
 )
 
 
@@ -202,52 +201,56 @@ SYSTEM_PROMPT = (
 
 def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | None]:
     last_err = None
-    for model_name in MODELS:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[img, SYSTEM_PROMPT],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=list[SpeechBubble],
-                    temperature=0.05,
-                ),
-            )
-            raw = (response.text or "[]").strip()
-            data = json.loads(raw)
-            if isinstance(data, list):
-                valid = []
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    ymin = int(item.get("ymin", 0))
-                    xmin = int(item.get("xmin", 0))
-                    ymax = int(item.get("ymax", 0))
-                    xmax = int(item.get("xmax", 0))
-                    tymin = int(item.get("tymin", ymin))
-                    txmin = int(item.get("txmin", xmin))
-                    tymax = int(item.get("tymax", ymax))
-                    txmax = int(item.get("txmax", xmax))
-                    uz = str(item.get("uz", "")).strip().upper()
-                    if ymin > ymax:
-                        ymin, ymax = ymax, ymin
-                    if xmin > xmax:
-                        xmin, xmax = xmax, xmin
-                    if tymin > tymax:
-                        tymin, tymax = tymax, tymin
-                    if txmin > txmax:
-                        txmin, txmax = txmax, txmin
-                    if uz and (ymax - ymin) >= 6 and (xmax - xmin) >= 6:
-                        valid.append({
-                            "ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax,
-                            "tymin": tymin, "txmin": txmin, "tymax": tymax, "txmax": txmax,
-                            "uz": uz,
-                        })
-                return _merge_overlapping_bubbles(valid), None
-        except Exception as e:
-            last_err = str(e)
-            logger.warning(f"Gemini ({model_name}) xatosi: {last_err[:140]}")
-            continue
+    for attempt in range(2):
+        for model_name in MODELS:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[img, SYSTEM_PROMPT],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=list[SpeechBubble],
+                        temperature=0.05,
+                    ),
+                )
+                raw = (response.text or "[]").strip()
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    valid = []
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        ymin = int(item.get("ymin", 0))
+                        xmin = int(item.get("xmin", 0))
+                        ymax = int(item.get("ymax", 0))
+                        xmax = int(item.get("xmax", 0))
+                        tymin = int(item.get("tymin", ymin))
+                        txmin = int(item.get("txmin", xmin))
+                        tymax = int(item.get("tymax", ymax))
+                        txmax = int(item.get("txmax", xmax))
+                        uz = str(item.get("uz", "")).strip().upper()
+                        if ymin > ymax:
+                            ymin, ymax = ymax, ymin
+                        if xmin > xmax:
+                            xmin, xmax = xmax, xmin
+                        if tymin > tymax:
+                            tymin, tymax = tymax, tymin
+                        if txmin > txmax:
+                            txmin, txmax = txmax, txmin
+                        if uz and (ymax - ymin) >= 6 and (xmax - xmin) >= 6:
+                            valid.append({
+                                "ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax,
+                                "tymin": tymin, "txmin": txmin, "tymax": tymax, "txmax": txmax,
+                                "uz": uz,
+                            })
+                    return _merge_overlapping_bubbles(valid), None
+            except Exception as e:
+                last_err = str(e)
+                logger.warning(f"Gemini ({model_name}) xatosi: {last_err[:140]}")
+                if "429" in last_err or "RESOURCE_EXHAUSTED" in last_err:
+                    time.sleep(4)
+                continue
+        time.sleep(2)
     return [], last_err
 
 
@@ -273,7 +276,6 @@ def clean_bubble_opencv(
 
     crop_gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
 
-    # 1. Pufakcha ichidagi fon rangi va qora/oq ekanligini aniqlash (MangaTranslator usuli)
     rel_tx1 = max(0, tx1 - ex1)
     rel_ty1 = max(0, ty1 - ey1)
     rel_tx2 = min(cw, tx2 - ex1)
@@ -283,7 +285,6 @@ def clean_bubble_opencv(
     if text_zone_gray.size == 0:
         text_zone_gray = crop_gray
 
-    # Otsu threshold bilan fon va harflarni ajratish
     _, otsu_bin = cv2.threshold(text_zone_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     white_ratio = np.count_nonzero(otsu_bin == 255) / max(1, otsu_bin.size)
     is_dark = white_ratio < 0.45
@@ -297,7 +298,6 @@ def clean_bubble_opencv(
         fill_bgr = tuple(int(c) for c in np.median(bg_pixels, axis=0)) if bg_pixels.size > 0 else (255, 255, 255)
         _, text_mask = cv2.threshold(crop_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-    # 2. Pufakcha chegarasini (ramkasini) himoya qilish: chetga ulangan chiziqlarni o'chirmaslik
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(text_mask, connectivity=8)
     clean_mask = np.zeros_like(text_mask)
 
@@ -320,11 +320,9 @@ def clean_bubble_opencv(
         if not touches_border and inside_text_box:
             clean_mask[labels == lbl] = 255
 
-    # Harflar chetini silliq tozalash uchun maskani biroz kengaytirish
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     clean_mask = cv2.dilate(clean_mask, kernel, iterations=1)
 
-    # Rangli/gradient fonli pufakcha bo'lsa OpenCV Telea inpaint, oq/qora bo'lsa tekis to'ldirish
     bg_std = float(np.std(bg_pixels)) if bg_pixels.size > 0 else 0.0
     if bg_std > 18.0:
         inpainted = cv2.inpaint(crop_bgr, clean_mask, 3, cv2.INPAINT_TELEA)
@@ -333,7 +331,6 @@ def clean_bubble_opencv(
         crop_bgr[clean_mask == 255] = fill_bgr
         img_bgr[ey1:ey2, ex1:ex2] = crop_bgr
 
-    # 3. Distance Transform bilan pufakcha ichidagi eng xavfsiz to'rtburchakni topish (MangaTranslator usuli)
     updated_gray = cv2.cvtColor(img_bgr[ey1:ey2, ex1:ex2], cv2.COLOR_BGR2GRAY)
     free_space = ((updated_gray < 110) if is_dark else (updated_gray > 180)).astype(np.uint8) * 255
     dist_map = cv2.distanceTransform(free_space, cv2.DIST_L2, 5)
@@ -341,7 +338,6 @@ def clean_bubble_opencv(
     cx = min(cw - 1, max(0, (rel_tx1 + rel_tx2) // 2))
     cy = min(ch - 1, max(0, (rel_ty1 + rel_ty2) // 2))
 
-    # Markazdan 4 tomonga xavfsiz masofani o'lchash
     min_wall = 4.0
     left_x = cx
     while left_x > 2 and dist_map[cy, left_x - 1] > min_wall:
@@ -516,7 +512,7 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> tuple[Image
     return cleaned_pil, drawn_count
 
 
-def normalize_image_memory_safe(img: Image.Image, max_w: int = 720, max_h: int = 2600) -> Image.Image:
+def normalize_image_memory_safe(img: Image.Image, max_w: int = 680, max_h: int = 2400) -> Image.Image:
     w, h = img.size
     scale = 1.0
     if w > max_w:
@@ -526,23 +522,6 @@ def normalize_image_memory_safe(img: Image.Image, max_w: int = 720, max_h: int =
     if scale < 1.0:
         img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
     return img
-
-
-def process_single_page_worker(idx: int, png_bytes: bytes, pw: float, ph: float):
-    im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-    del png_bytes
-    im = normalize_image_memory_safe(im, max_w=720)
-
-    bubbles, err = detect_and_translate_bubbles(im)
-    im, drawn = render_translated_page(im, bubbles)
-
-    img_buf = io.BytesIO()
-    im.save(img_buf, format="JPEG", quality=84)
-    jpg_bytes = img_buf.getvalue()
-
-    del im, img_buf, bubbles
-    gc.collect()
-    return idx, jpg_bytes, pw, ph, drawn, err
 
 
 def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str | None, int, int, str | None]:
@@ -558,43 +537,34 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     out_doc = fitz.open()
     total_drawn = 0
     api_error = None
-    completed_count = 0
 
     try:
-        for batch_start in range(0, total_pages, PARALLEL_WORKERS):
-            batch_end = min(total_pages, batch_start + PARALLEL_WORKERS)
-            tasks = []
-            for i in range(batch_start, batch_end):
-                page = src_doc[i]
-                pw, ph = page.rect.width, page.rect.height
-                zoom = min(1.0, 720.0 / max(1.0, pw))
-                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-                tasks.append((i, pix.tobytes("png"), pw, ph))
-                del pix
+        for i in range(total_pages):
+            page = src_doc[i]
+            pw, ph = page.rect.width, page.rect.height
+            zoom = min(1.0, 680.0 / max(1.0, pw))
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            del pix
 
-            batch_results = {}
-            with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
-                futures = {
-                    pool.submit(process_single_page_worker, idx, png_b, pw, ph): idx
-                    for idx, png_b, pw, ph in tasks
-                }
-                del tasks
-                for fut in as_completed(futures):
-                    idx, jpg_bytes, pw, ph, drawn, err = fut.result()
-                    batch_results[idx] = (jpg_bytes, pw, ph)
-                    total_drawn += drawn
-                    if err and not drawn:
-                        api_error = err
-                    completed_count += 1
-                    progress_cb(completed_count, total_pages)
+            im = normalize_image_memory_safe(im, max_w=680)
+            bubbles, err = detect_and_translate_bubbles(im)
+            im, drawn = render_translated_page(im, bubbles)
 
-            for idx in range(batch_start, batch_end):
-                jpg_bytes, pw, ph = batch_results[idx]
-                new_page = out_doc.new_page(width=pw, height=ph)
-                new_page.insert_image(new_page.rect, stream=jpg_bytes)
+            img_buf = io.BytesIO()
+            im.save(img_buf, format="JPEG", quality=82)
+            jpg_bytes = img_buf.getvalue()
 
-            del batch_results
+            new_page = out_doc.new_page(width=pw, height=ph)
+            new_page.insert_image(new_page.rect, stream=jpg_bytes)
+
+            total_drawn += drawn
+            if err and not drawn:
+                api_error = err
+
+            del im, img_buf, jpg_bytes, bubbles
             gc.collect()
+            progress_cb(i + 1, total_pages)
 
         out_doc.save(pdf_path, garbage=3, deflate=True)
         out_doc.close()
@@ -613,11 +583,11 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
 
 def translate_single_image_bytes(img_bytes: bytes) -> tuple[bytes, int, str | None]:
     im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-    im = normalize_image_memory_safe(im, max_w=900)
+    im = normalize_image_memory_safe(im, max_w=850)
     bubbles, err = detect_and_translate_bubbles(im)
     im, drawn = render_translated_page(im, bubbles)
     out_buf = io.BytesIO()
-    im.save(out_buf, format="JPEG", quality=90)
+    im.save(out_buf, format="JPEG", quality=88)
     del im, bubbles
     gc.collect()
     return out_buf.getvalue(), drawn, err
@@ -629,7 +599,7 @@ WELCOME_TEXT = (
     "🤖 **Qanday ishlaydi?**\n"
     f"1️⃣ 📂 Menga istalgan ruscha, inglizcha, yaponcha, koreyscha yoki xitoycha **PDF fayl** yuboring ({MAX_PAGES} varoqgacha).\n"
     "2️⃣ 🖼️ Yoki shunchaki **bitta manga sahifasi (rasm)** tashlang.\n"
-    "3️⃣ ⚡ Men barcha pufakchalarni parallel rejimda tezkor tozalab, o‘rniga komiks shriftda **🇺🇿 O‘zbekcha tarjimasini** yozib qaytaraman!\n\n"
+    "3️⃣ ⚡ Men barcha pufakchalarni tezkor tozalab, o‘rniga komiks shriftda **🇺🇿 O‘zbekcha tarjimasini** yozib qaytaraman!\n\n"
     "⚙️ Tizim holatini tekshirish: /test"
 )
 
@@ -648,7 +618,7 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await msg.edit_text(
             f"✅ Holat: MangaUz OCRTranslate Turbo ({MAX_PAGES} varoqgacha)\n"
-            f"✅ Tezlik rejimi: {PARALLEL_WORKERS}x Parallel AI + OpenCV Otsu ⚡\n"
+            f"✅ Rejim: RAM-Safe + OpenCV Otsu ⚡\n"
             f"✅ Model ({MODELS[0]}): {(resp.text or '').strip()} 🚀\n"
             f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
@@ -702,10 +672,10 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     def on_progress(done_cnt: int, total: int):
         now = time.time()
-        if done_cnt == 1 or (now - last_edit[0]) >= 2.0 or done_cnt == total:
+        if done_cnt == 1 or (now - last_edit[0]) >= 2.5 or done_cnt == total:
             last_edit[0] = now
             asyncio.run_coroutine_threadsafe(
-                safe_edit(f"⚡ Parallel tarjima ketmoqda...\n📊 Tayyor: {done_cnt} / {total} varoq"),
+                safe_edit(f"⚡ Tarjima ketmoqda...\n📊 Tayyor: {done_cnt} / {total} varoq"),
                 loop,
             )
 
