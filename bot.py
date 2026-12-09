@@ -10,10 +10,11 @@ import tempfile
 import threading
 import urllib.request
 from pathlib import Path
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
+import cv2
+import numpy as np
 import fitz  # PyMuPDF
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
@@ -35,7 +36,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_PAGES = 50
-PARALLEL_WORKERS = 3  # Bir vaqtda 3 ta sahifani parallel tarjima qilish
+PARALLEL_WORKERS = 3
 
 
 # ===================== 1. TOKEN VA MUHIT =====================
@@ -250,138 +251,125 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
     return [], last_err
 
 
-# ===================== 5. OCRTRANSLATE TOZALASH VA TYPESETTING =====================
-def clean_and_measure_bubble(
-    img: Image.Image,
-    bx1_raw: int, by1_raw: int, bx2_raw: int, by2_raw: int,
-    tx1_raw: int, ty1_raw: int, tx2_raw: int, ty2_raw: int,
+# ===================== 5. MANGATRANSLATOR USLUBIDA OPENCV TOZALASH =====================
+def clean_bubble_opencv(
+    img_bgr: np.ndarray,
+    bx1: int, by1: int, bx2: int, by2: int,
+    tx1: int, ty1: int, tx2: int, ty2: int,
 ) -> tuple[bool, tuple[int, int, int, int], tuple[int, int]]:
-    W, H = img.size
+    H, W = img_bgr.shape[:2]
+    tw = max(12, tx2 - tx1)
+    th = max(12, ty2 - ty1)
 
-    tw = max(12, tx2_raw - tx1_raw)
-    th = max(12, ty2_raw - ty1_raw)
-    ex1 = max(0, min(bx1_raw, tx1_raw - max(5, int(tw * 0.10))))
-    ey1 = max(0, min(by1_raw, ty1_raw - max(5, int(th * 0.10))))
-    ex2 = min(W, max(bx2_raw, tx2_raw + max(5, int(tw * 0.10))))
-    ey2 = min(H, max(by2_raw, ty2_raw + max(5, int(th * 0.10))))
+    ex1 = max(0, min(bx1, tx1 - max(6, int(tw * 0.12))))
+    ey1 = max(0, min(by1, ty1 - max(6, int(th * 0.12))))
+    ex2 = min(W, max(bx2, tx2 + max(6, int(tw * 0.12))))
+    ey2 = min(H, max(by2, ty2 + max(6, int(th * 0.12))))
 
-    px_all = img.load()
-    border_lums = []
-    step_x = max(1, (ex2 - ex1) // 25)
-    step_y = max(1, (ey2 - ey1) // 25)
-    for px in range(ex1, ex2, step_x):
-        for py in (ey1, max(ey1, ey2 - 1)):
-            r, g, b = px_all[px, py]
-            border_lums.append(r + g + b)
-    for py in range(ey1, ey2, step_y):
-        for px in (ex1, max(ex1, ex2 - 1)):
-            r, g, b = px_all[px, py]
-            border_lums.append(r + g + b)
+    crop_bgr = img_bgr[ey1:ey2, ex1:ex2]
+    ch, cw = crop_bgr.shape[:2]
+    if ch < 8 or cw < 8:
+        return False, (bx1, by1, bx2, by2), (tw, th)
 
-    border_lums.sort()
-    median_sum = border_lums[len(border_lums) // 2] if border_lums else 765
-    is_dark = median_sum < 345
-    bg_color = (14, 14, 14) if is_dark else (255, 255, 255)
+    crop_gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
 
-    clean_x1 = max(0, tx1_raw - max(4, int(tw * 0.08)))
-    clean_y1 = max(0, ty1_raw - max(4, int(th * 0.08)))
-    clean_x2 = min(W, tx2_raw + max(4, int(tw * 0.08)))
-    clean_y2 = min(H, ty2_raw + max(4, int(th * 0.08)))
+    # 1. Pufakcha ichidagi fon rangi va qora/oq ekanligini aniqlash (MangaTranslator usuli)
+    rel_tx1 = max(0, tx1 - ex1)
+    rel_ty1 = max(0, ty1 - ey1)
+    rel_tx2 = min(cw, tx2 - ex1)
+    rel_ty2 = min(ch, ty2 - ey1)
 
-    ImageDraw.Draw(img).rectangle([clean_x1, clean_y1, clean_x2, clean_y2], fill=bg_color)
+    text_zone_gray = crop_gray[rel_ty1:rel_ty2, rel_tx1:rel_tx2]
+    if text_zone_gray.size == 0:
+        text_zone_gray = crop_gray
 
-    crop = img.crop((ex1, ey1, ex2, ey2))
-    cw, ch = crop.size
-    pixels = crop.load()
+    # Otsu threshold bilan fon va harflarni ajratish
+    _, otsu_bin = cv2.threshold(text_zone_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    white_ratio = np.count_nonzero(otsu_bin == 255) / max(1, otsu_bin.size)
+    is_dark = white_ratio < 0.45
 
-    ink_thresh = 180 if is_dark else 645
-    protected = bytearray(cw * ch)
-    q = deque()
+    if is_dark:
+        bg_pixels = crop_bgr[crop_gray < 90]
+        fill_bgr = tuple(int(c) for c in np.median(bg_pixels, axis=0)) if bg_pixels.size > 0 else (14, 14, 14)
+        _, text_mask = cv2.threshold(crop_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    else:
+        bg_pixels = crop_bgr[crop_gray > 170]
+        fill_bgr = tuple(int(c) for c in np.median(bg_pixels, axis=0)) if bg_pixels.size > 0 else (255, 255, 255)
+        _, text_mask = cv2.threshold(crop_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-    for px in range(cw):
-        for py in (0, ch - 1):
-            r, g, b = pixels[px, py]
-            if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
-                idx = py * cw + px
-                if not protected[idx]:
-                    protected[idx] = 1
-                    q.append((px, py))
-    for py in range(ch):
-        for px in (0, cw - 1):
-            r, g, b = pixels[px, py]
-            if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
-                idx = py * cw + px
-                if not protected[idx]:
-                    protected[idx] = 1
-                    q.append((px, py))
+    # 2. Pufakcha chegarasini (ramkasini) himoya qilish: chetga ulangan chiziqlarni o'chirmaslik
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(text_mask, connectivity=8)
+    clean_mask = np.zeros_like(text_mask)
 
-    while q:
-        cx, cy = q.popleft()
-        for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
-            if 0 <= nx < cw and 0 <= ny < ch:
-                idx = ny * cw + nx
-                if not protected[idx]:
-                    r, g, b = pixels[nx, ny]
-                    if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
-                        protected[idx] = 1
-                        q.append((nx, ny))
+    pad_x = max(3, int(tw * 0.06))
+    pad_y = max(3, int(th * 0.06))
+    safe_x1 = max(0, rel_tx1 - pad_x)
+    safe_y1 = max(0, rel_ty1 - pad_y)
+    safe_x2 = min(cw, rel_tx2 + pad_x)
+    safe_y2 = min(ch, rel_ty2 + pad_y)
 
-    for py in range(ch):
-        row_off = py * cw
-        for px in range(cw):
-            if not protected[row_off + px]:
-                r, g, b = pixels[px, py]
-                if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
-                    pixels[px, py] = bg_color
+    for lbl in range(1, num_labels):
+        lx, ly, lw, lh, area = stats[lbl]
+        if area < 4:
+            continue
+        touches_border = (lx <= 1 or ly <= 1 or (lx + lw) >= cw - 1 or (ly + lh) >= ch - 1)
+        inside_text_box = (
+            (lx + lw // 2) >= safe_x1 and (lx + lw // 2) <= safe_x2 and
+            (ly + lh // 2) >= safe_y1 and (ly + lh // 2) <= safe_y2
+        )
+        if not touches_border and inside_text_box:
+            clean_mask[labels == lbl] = 255
 
-    img.paste(crop, (ex1, ey1))
-    del crop
+    # Harflar chetini silliq tozalash uchun maskani biroz kengaytirish
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    clean_mask = cv2.dilate(clean_mask, kernel, iterations=1)
 
-    full_px = img.load()
-    cx_abs = (clean_x1 + clean_x2) // 2
-    cy_abs = (clean_y1 + clean_y2) // 2
+    # Rangli/gradient fonli pufakcha bo'lsa OpenCV Telea inpaint, oq/qora bo'lsa tekis to'ldirish
+    bg_std = float(np.std(bg_pixels)) if bg_pixels.size > 0 else 0.0
+    if bg_std > 18.0:
+        inpainted = cv2.inpaint(crop_bgr, clean_mask, 3, cv2.INPAINT_TELEA)
+        img_bgr[ey1:ey2, ex1:ex2] = inpainted
+    else:
+        crop_bgr[clean_mask == 255] = fill_bgr
+        img_bgr[ey1:ey2, ex1:ex2] = crop_bgr
 
-    def is_clean_bg(px: int, py: int) -> bool:
-        r, g, b = full_px[px, py]
-        s = r + g + b
-        return (s < 165) if is_dark else (s > 660)
+    # 3. Distance Transform bilan pufakcha ichidagi eng xavfsiz to'rtburchakni topish (MangaTranslator usuli)
+    updated_gray = cv2.cvtColor(img_bgr[ey1:ey2, ex1:ex2], cv2.COLOR_BGR2GRAY)
+    free_space = ((updated_gray < 110) if is_dark else (updated_gray > 180)).astype(np.uint8) * 255
+    dist_map = cv2.distanceTransform(free_space, cv2.DIST_L2, 5)
 
-    top_y = cy_abs
-    while top_y > max(0, by1_raw - int(H * 0.05)) and is_clean_bg(cx_abs, top_y - 1):
+    cx = min(cw - 1, max(0, (rel_tx1 + rel_tx2) // 2))
+    cy = min(ch - 1, max(0, (rel_ty1 + rel_ty2) // 2))
+
+    # Markazdan 4 tomonga xavfsiz masofani o'lchash
+    min_wall = 4.0
+    left_x = cx
+    while left_x > 2 and dist_map[cy, left_x - 1] > min_wall:
+        left_x -= 1
+    right_x = cx
+    while right_x < cw - 3 and dist_map[cy, right_x + 1] > min_wall:
+        right_x += 1
+    top_y = cy
+    while top_y > 2 and dist_map[top_y - 1, cx] > min_wall:
         top_y -= 1
-
-    bot_y = cy_abs
-    while bot_y < min(H - 1, by2_raw + int(H * 0.05)) and is_clean_bg(cx_abs, bot_y + 1):
+    bot_y = cy
+    while bot_y < ch - 3 and dist_map[bot_y + 1, cx] > min_wall:
         bot_y += 1
 
-    left_x = cx_abs
-    while left_x > max(0, bx1_raw - int(W * 0.04)) and is_clean_bg(left_x - 1, cy_abs):
-        left_x -= 1
+    final_bx1 = ex1 + left_x
+    final_by1 = ey1 + top_y
+    final_bx2 = ex1 + right_x
+    final_by2 = ey1 + bot_y
 
-    right_x = cx_abs
-    while right_x < min(W - 1, bx2_raw + int(W * 0.04)) and is_clean_bg(right_x + 1, cy_abs):
-        right_x += 1
+    if final_bx2 - final_bx1 < 24:
+        final_bx1, final_bx2 = tx1, max(tx1 + 24, tx2)
+    if final_by2 - final_by1 < 18:
+        final_by1, final_by2 = ty1, max(ty1 + 18, ty2)
 
-    span_w = max(24, right_x - left_x)
-    span_h = max(20, bot_y - top_y)
-    mx = max(4, int(span_w * 0.08))
-    my = max(4, int(span_h * 0.08))
-
-    bx1 = left_x + mx
-    by1 = top_y + my
-    bx2 = right_x - mx
-    by2 = bot_y - my
-
-    if bx2 - bx1 < 24:
-        bx1 = clean_x1
-        bx2 = max(clean_x1 + 24, clean_x2)
-    if by2 - by1 < 18:
-        by1 = clean_y1
-        by2 = max(clean_y1 + 18, clean_y2)
-
-    return is_dark, (bx1, by1, bx2, by2), (tw, th)
+    return is_dark, (final_bx1, final_by1, final_bx2, final_by2), (tw, th)
 
 
+# ===================== 6. MATN JOYLASHTIRISH (TYPESETTING) =====================
 def break_long_word(draw: ImageDraw.ImageDraw, word: str, font: ImageFont.FreeTypeFont, max_w: int) -> list[str]:
     parts = []
     cur = ""
@@ -462,11 +450,12 @@ def wrap_text_proportional(
     return font, lines
 
 
-def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
+def render_translated_page(img: Image.Image, bubbles: list[dict]) -> tuple[Image.Image, int]:
     if not bubbles:
-        return 0
+        return img, 0
 
     W, H = img.size
+    img_bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
     prepared = []
 
     for item in bubbles:
@@ -487,15 +476,19 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
         if (bx2_r - bx1_r) < 12 or (by2_r - by1_r) < 10:
             continue
 
-        is_dark, box, orig_size = clean_and_measure_bubble(
-            img, bx1_r, by1_r, bx2_r, by2_r, tx1_r, ty1_r, tx2_r, ty2_r
+        is_dark, box, orig_size = clean_bubble_opencv(
+            img_bgr, bx1_r, by1_r, bx2_r, by2_r, tx1_r, ty1_r, tx2_r, ty2_r
         )
         prepared.append((uz_text, is_dark, box, orig_size))
 
-    draw = ImageDraw.Draw(img)
+    cleaned_pil = Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
+    del img_bgr
+
+    draw = ImageDraw.Draw(cleaned_pil)
     drawn_count = 0
     for uz_text, is_dark, (bx1, by1, bx2, by2), (orig_tw, orig_th) in prepared:
         fg_color = (255, 255, 255) if is_dark else (12, 12, 12)
+        outline_color = (12, 12, 12) if is_dark else (255, 255, 255)
         inner_w = max(20, bx2 - bx1)
         inner_h = max(16, by2 - by1)
 
@@ -508,12 +501,19 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
             tb = draw.textbbox((0, 0), ln, font=font)
             lw = tb[2] - tb[0]
             curr_x = bx1 + ((bx2 - bx1) - lw) // 2
-            draw.text((curr_x, curr_y), ln, fill=fg_color, font=font)
+            draw.text(
+                (curr_x, curr_y),
+                ln,
+                fill=fg_color,
+                font=font,
+                stroke_width=1,
+                stroke_fill=outline_color,
+            )
             curr_y += line_h
 
         drawn_count += 1
 
-    return drawn_count
+    return cleaned_pil, drawn_count
 
 
 def normalize_image_memory_safe(img: Image.Image, max_w: int = 720, max_h: int = 2600) -> Image.Image:
@@ -529,13 +529,12 @@ def normalize_image_memory_safe(img: Image.Image, max_w: int = 720, max_h: int =
 
 
 def process_single_page_worker(idx: int, png_bytes: bytes, pw: float, ph: float):
-    """Bitta sahifani mustaqil qayta ishlovchi worker (parallel ishlash uchun)."""
     im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
     del png_bytes
     im = normalize_image_memory_safe(im, max_w=720)
 
     bubbles, err = detect_and_translate_bubbles(im)
-    drawn = render_translated_page(im, bubbles)
+    im, drawn = render_translated_page(im, bubbles)
 
     img_buf = io.BytesIO()
     im.save(img_buf, format="JPEG", quality=84)
@@ -562,7 +561,6 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
     completed_count = 0
 
     try:
-        # Sahifalarni PARALLEL_WORKERS tadan guruhlab parallel tarjima qilamiz (RAM tejash uchun)
         for batch_start in range(0, total_pages, PARALLEL_WORKERS):
             batch_end = min(total_pages, batch_start + PARALLEL_WORKERS)
             tasks = []
@@ -590,7 +588,6 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
                     completed_count += 1
                     progress_cb(completed_count, total_pages)
 
-            # Natijalarni tartib bilan PDF ga joylaymiz
             for idx in range(batch_start, batch_end):
                 jpg_bytes, pw, ph = batch_results[idx]
                 new_page = out_doc.new_page(width=pw, height=ph)
@@ -618,7 +615,7 @@ def translate_single_image_bytes(img_bytes: bytes) -> tuple[bytes, int, str | No
     im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     im = normalize_image_memory_safe(im, max_w=900)
     bubbles, err = detect_and_translate_bubbles(im)
-    drawn = render_translated_page(im, bubbles)
+    im, drawn = render_translated_page(im, bubbles)
     out_buf = io.BytesIO()
     im.save(out_buf, format="JPEG", quality=90)
     del im, bubbles
@@ -626,7 +623,7 @@ def translate_single_image_bytes(img_bytes: bytes) -> tuple[bytes, int, str | No
     return out_buf.getvalue(), drawn, err
 
 
-# ===================== 6. TELEGRAM HANDLERLAR =====================
+# ===================== 7. TELEGRAM HANDLERLAR =====================
 WELCOME_TEXT = (
     "👋✨ **MangaUz — Tezkor AI Manga/Manhwa Tarjimon Botiga xush kelibsiz!** 🚀📚\n\n"
     "🤖 **Qanday ishlaydi?**\n"
@@ -651,7 +648,7 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await msg.edit_text(
             f"✅ Holat: MangaUz OCRTranslate Turbo ({MAX_PAGES} varoqgacha)\n"
-            f"✅ Tezlik rejimi: {PARALLEL_WORKERS}x Parallel AI ⚡\n"
+            f"✅ Tezlik rejimi: {PARALLEL_WORKERS}x Parallel AI + OpenCV Otsu ⚡\n"
             f"✅ Model ({MODELS[0]}): {(resp.text or '').strip()} 🚀\n"
             f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
