@@ -66,7 +66,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"MangaUz v5.5 RAM-Safe 50-Page Bot is Live!")
+        self.wfile.write(b"MangaUz v5.6 Improved Clean + Fit Bot is Live!")
 
     def do_HEAD(self):
         self.send_response(200)
@@ -134,7 +134,7 @@ client = genai.Client(
 )
 
 MANGADEX_API = "https://api.mangadex.org"
-HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.5"}
+HTTP_HEADERS = {"User-Agent": "MangaUzBot/5.6"}
 
 SEARCH_CACHE: dict[str, dict] = {}
 CHAPTER_CACHE: dict[str, dict] = {}
@@ -408,7 +408,7 @@ def get_chapter_page_urls(chapter_id: str) -> list[str]:
     return [f"{base_url}/{folder}/{ch_hash}/{fname}" for fname in files][:MAX_PAGES]
 
 
-# ===================== 5. TEZKOR 2-BOSQICHLI AI TAHLIL =====================
+# ===================== 5. AI TAHLIL =====================
 def _merge_overlapping_bubbles(bubbles: list[dict]) -> list[dict]:
     if len(bubbles) <= 1:
         return bubbles
@@ -457,12 +457,13 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
         "1. Sahifadagi BARCHA tarjima qilinishi kerak bo'lgan yozuvlarni top: suhbat pufakchalari, fikr bulutlari, "
         "hikoyachi ramkalari, televizor/ekran yozuvlari, sarlavha va oxirgi kredit yozuvlari (ruscha, inglizcha, yaponcha, koreyscha, xitoycha).\n"
         "2. FAQAT kiyimdagi printlarga (masalan 'SCHOOL CHILD') va fonga chizilgan sof yaponcha tovush ierogliflariga tegma! "
-        "Lekin ruscha/inglizcha qichqiriqlar ('ВУУХ', 'КШШШШ!', 'БУУМ!', 'ИПАААААТЬ!') bo'lsa ularni ham ALBATTA tarjima qil.\n"
+        "Lekin ruscha/inglizcha qichqiriqlar ('ВУУХ', 'КШШШШ!', 'БУУМ!', 'ИПААААААТЬ!') bo'lsa ularni ham ALBATTA tarjima qil.\n"
         "3. Har bir pufakcha uchun 2 xil koordinata ber (0..1000):\n"
         "   - (ymin, xmin, ymax, xmax): butun pufakcha/ramkaning ichki chegarasi;\n"
         "   - (tymin, txmin, tymax, txmax): o'sha pufakcha ichidagi ESKI HARFLAR egallab turgan aniq to'rtburchak hudud (barcha qatorlarni to'liq qamrab olsin!).\n"
         "4. Bitta pufakcha ichidagi barcha qatorlarni BITTA yagona ob'ekt qilib ber (aslo bitta pufakchani 2 ga bo'lma!).\n"
-        "5. 'uz' maydoniga o'zbek tilidagi jonli, adabiy va bexato tarjimani KATTA HARFLARDA (O' va G' bilan) yoz."
+        "5. 'uz' maydoniga o'zbek tilidagi jonli, adabiy va bexato tarjimani KATTA HARFLARDA (O' va G' bilan) yoz.\n"
+        "6. Matn chegarasini (tymin/txmin/tymax/txmax) iloji boricha aniq va biroz kengroq ber, chunki keyin eski matn to'liq o'chiriladi."
     )
     last_err = None
     for model_name in MODELS:
@@ -514,7 +515,7 @@ def detect_and_translate_bubbles(img: Image.Image) -> tuple[list[dict], str | No
     return [], last_err
 
 
-# ===================== 6. TEZKOR TOZALASH VA PROPORSIONAL JOYLASH =====================
+# ===================== 6. YAXSHILANGAN TOZALASH VA JOYLASH =====================
 def clean_and_measure_bubble(
     img: Image.Image,
     bx1_raw: int, by1_raw: int, bx2_raw: int, by2_raw: int,
@@ -522,43 +523,52 @@ def clean_and_measure_bubble(
 ) -> tuple[bool, tuple[int, int, int, int], tuple[int, int]]:
     W, H = img.size
 
-    tw = max(12, tx2_raw - tx1_raw)
-    th = max(12, ty2_raw - ty1_raw)
-    ex1 = max(0, min(bx1_raw, tx1_raw - max(5, int(tw * 0.10))))
-    ey1 = max(0, min(by1_raw, ty1_raw - max(5, int(th * 0.10))))
-    ex2 = min(W, max(bx2_raw, tx2_raw + max(5, int(tw * 0.10))))
-    ey2 = min(H, max(by2_raw, ty2_raw + max(5, int(th * 0.10))))
+    tw = max(14, tx2_raw - tx1_raw)
+    th = max(14, ty2_raw - ty1_raw)
+
+    # Matn maydonini kengaytirib tozalaymiz (eski matn qoldiqlarini yaxshiroq olish)
+    expand_x = max(9, int(tw * 0.20))
+    expand_y = max(9, int(th * 0.20))
+
+    clean_x1 = max(0, tx1_raw - expand_x)
+    clean_y1 = max(0, ty1_raw - expand_y)
+    clean_x2 = min(W, tx2_raw + expand_x)
+    clean_y2 = min(H, ty2_raw + expand_y)
+
+    # Pufakcha chegarasidan juda uzoqqa chiqmaslik
+    clean_x1 = max(clean_x1, bx1_raw - 6)
+    clean_y1 = max(clean_y1, by1_raw - 6)
+    clean_x2 = min(clean_x2, bx2_raw + 6)
+    clean_y2 = min(clean_y2, by2_raw + 6)
 
     px_all = img.load()
     border_lums = []
-    step_x = max(1, (ex2 - ex1) // 25)
-    step_y = max(1, (ey2 - ey1) // 25)
-    for px in range(ex1, ex2, step_x):
-        for py in (ey1, max(ey1, ey2 - 1)):
+    step_x = max(1, (clean_x2 - clean_x1) // 18)
+    step_y = max(1, (clean_y2 - clean_y1) // 18)
+
+    for px in range(clean_x1, clean_x2, step_x):
+        for py in (clean_y1, max(clean_y1, clean_y2 - 1)):
             r, g, b = px_all[px, py]
             border_lums.append(r + g + b)
-    for py in range(ey1, ey2, step_y):
-        for px in (ex1, max(ex1, ex2 - 1)):
+    for py in range(clean_y1, clean_y2, step_y):
+        for px in (clean_x1, max(clean_x1, clean_x2 - 1)):
             r, g, b = px_all[px, py]
             border_lums.append(r + g + b)
 
     border_lums.sort()
     median_sum = border_lums[len(border_lums) // 2] if border_lums else 765
-    is_dark = median_sum < 345
-    bg_color = (14, 14, 14) if is_dark else (255, 255, 255)
+    is_dark = median_sum < 360
+    bg_color = (16, 16, 16) if is_dark else (253, 253, 253)
 
-    clean_x1 = max(0, tx1_raw - max(4, int(tw * 0.08)))
-    clean_y1 = max(0, ty1_raw - max(4, int(th * 0.08)))
-    clean_x2 = min(W, tx2_raw + max(4, int(tw * 0.08)))
-    clean_y2 = min(H, ty2_raw + max(4, int(th * 0.08)))
-
+    # Avval to'liq tozalash
     ImageDraw.Draw(img).rectangle([clean_x1, clean_y1, clean_x2, clean_y2], fill=bg_color)
 
-    crop = img.crop((ex1, ey1, ex2, ey2))
+    # Qolgan ink nuqtalarni tozalash
+    crop = img.crop((clean_x1, clean_y1, clean_x2, clean_y2))
     cw, ch = crop.size
     pixels = crop.load()
 
-    ink_thresh = 180 if is_dark else 645
+    ink_thresh = 185 if is_dark else 630
     protected = bytearray(cw * ch)
     q = deque()
 
@@ -598,50 +608,53 @@ def clean_and_measure_bubble(
                 if ((r + g + b) > ink_thresh if is_dark else (r + g + b) < ink_thresh):
                     pixels[px, py] = bg_color
 
-    img.paste(crop, (ex1, ey1))
+    img.paste(crop, (clean_x1, clean_y1))
     del crop
 
+    # Toza maydonni o'lchash
     full_px = img.load()
     cx_abs = (clean_x1 + clean_x2) // 2
     cy_abs = (clean_y1 + clean_y2) // 2
 
     def is_clean_bg(px: int, py: int) -> bool:
+        if not (0 <= px < W and 0 <= py < H):
+            return False
         r, g, b = full_px[px, py]
         s = r + g + b
-        return (s < 165) if is_dark else (s > 660)
+        return (s < 175) if is_dark else (s > 650)
 
     top_y = cy_abs
-    while top_y > max(0, by1_raw - int(H * 0.05)) and is_clean_bg(cx_abs, top_y - 1):
+    while top_y > max(0, by1_raw - 8) and is_clean_bg(cx_abs, top_y - 1):
         top_y -= 1
 
     bot_y = cy_abs
-    while bot_y < min(H - 1, by2_raw + int(H * 0.05)) and is_clean_bg(cx_abs, bot_y + 1):
+    while bot_y < min(H - 1, by2_raw + 8) and is_clean_bg(cx_abs, bot_y + 1):
         bot_y += 1
 
     left_x = cx_abs
-    while left_x > max(0, bx1_raw - int(W * 0.04)) and is_clean_bg(left_x - 1, cy_abs):
+    while left_x > max(0, bx1_raw - 8) and is_clean_bg(left_x - 1, cy_abs):
         left_x -= 1
 
     right_x = cx_abs
-    while right_x < min(W - 1, bx2_raw + int(W * 0.04)) and is_clean_bg(right_x + 1, cy_abs):
+    while right_x < min(W - 1, bx2_raw + 8) and is_clean_bg(right_x + 1, cy_abs):
         right_x += 1
 
-    span_w = max(24, right_x - left_x)
-    span_h = max(20, bot_y - top_y)
-    mx = max(4, int(span_w * 0.08))
-    my = max(4, int(span_h * 0.08))
+    span_w = max(30, right_x - left_x)
+    span_h = max(24, bot_y - top_y)
+    mx = max(7, int(span_w * 0.11))
+    my = max(6, int(span_h * 0.11))
 
     bx1 = left_x + mx
     by1 = top_y + my
     bx2 = right_x - mx
     by2 = bot_y - my
 
-    if bx2 - bx1 < 24:
-        bx1 = clean_x1
-        bx2 = max(clean_x1 + 24, clean_x2)
-    if by2 - by1 < 18:
-        by1 = clean_y1
-        by2 = max(clean_y1 + 18, clean_y2)
+    if bx2 - bx1 < 28:
+        bx1 = clean_x1 + 5
+        bx2 = max(bx1 + 28, clean_x2 - 5)
+    if by2 - by1 < 22:
+        by1 = clean_y1 + 5
+        by2 = max(by1 + 22, clean_y2 - 5)
 
     return is_dark, (bx1, by1, bx2, by2), (tw, th)
 
@@ -671,13 +684,14 @@ def wrap_text_proportional(
 ):
     raw_words = text.split()
     if not raw_words:
-        return get_font(16), []
+        return get_font(15), []
 
-    target_area = max(box_w * box_h * 0.72, orig_tw * orig_th * 0.95)
-    target_area = min(target_area, box_w * box_h * 0.88)
+    # Konservativroq o'lcham — pufakchadan chiqib ketmasligi uchun
+    target_area = max(box_w * box_h * 0.65, orig_tw * orig_th * 0.85)
+    target_area = min(target_area, box_w * box_h * 0.80)
     char_count = max(1, len(text))
-    est_size = int((target_area / (char_count * 0.62)) ** 0.5)
-    start_size = max(13, min(52, est_size, int(box_h * 0.55)))
+    est_size = int((target_area / (char_count * 0.70)) ** 0.5)
+    start_size = max(12, min(44, est_size, int(box_h * 0.46)))
 
     for size in range(start_size, 11, -1):
         font = get_font(size)
@@ -698,9 +712,9 @@ def wrap_text_proportional(
         if current:
             lines.append(current)
 
-        line_h = int(size * 1.15)
+        line_h = int(size * 1.18)
         total_h = len(lines) * line_h
-        if total_h <= box_h:
+        if total_h <= box_h - 6:
             return font, lines
 
     font = get_font(12)
@@ -759,19 +773,19 @@ def render_translated_page(img: Image.Image, bubbles: list[dict]) -> int:
     draw = ImageDraw.Draw(img)
     drawn_count = 0
     for uz_text, is_dark, (bx1, by1, bx2, by2), (orig_tw, orig_th) in prepared:
-        fg_color = (255, 255, 255) if is_dark else (12, 12, 12)
-        inner_w = max(20, bx2 - bx1)
-        inner_h = max(16, by2 - by1)
+        fg_color = (255, 255, 255) if is_dark else (10, 10, 10)
+        inner_w = max(22, bx2 - bx1)
+        inner_h = max(18, by2 - by1)
 
         font, lines = wrap_text_proportional(draw, uz_text, inner_w, inner_h, orig_tw, orig_th)
-        line_h = int(font.size * 1.15) if hasattr(font, "size") else 16
+        line_h = int(font.size * 1.18) if hasattr(font, "size") else 15
         total_h = len(lines) * line_h
-        curr_y = by1 + ((by2 - by1) - total_h) // 2
+        curr_y = by1 + max(0, ((by2 - by1) - total_h) // 2)
 
         for ln in lines:
             tb = draw.textbbox((0, 0), ln, font=font)
             lw = tb[2] - tb[0]
-            curr_x = bx1 + ((bx2 - bx1) - lw) // 2
+            curr_x = bx1 + max(0, ((bx2 - bx1) - lw) // 2)
             draw.text((curr_x, curr_y), ln, fill=fg_color, font=font)
             curr_y += line_h
 
@@ -919,7 +933,7 @@ def build_translated_pdf_from_bytes(pdf_bytes: bytes, progress_cb) -> tuple[str 
 
 # ===================== 7. TELEGRAM HANDLERLAR =====================
 WELCOME_TEXT = (
-    "👋✨ **Assalomu alaykum! MangaUz v5.5 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
+    "👋✨ **Assalomu alaykum! MangaUz v5.6 AI tarjimon botiga xush kelibsiz!** 🚀📚\n\n"
     "🤖 **Men nima qila olaman?**\n\n"
     "1️⃣ 🔎 **Istalgan Manga, Manhwa va Manhua qidirish:**\n"
     "   • Botga asar nomini yozing (🇺🇿 o‘zbekcha, 🇷🇺 ruscha yoki 🇬🇧 inglizcha — farqi yo‘q!).\n"
@@ -941,16 +955,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"📘 **MangaUz v5.5 — Foydalanish bo‘yicha qo‘llanma ({MAX_PAGES} varoqgacha)** 🧭\n\n"
+        f"📘 **MangaUz v5.6 — Foydalanish bo‘yicha qo‘llanma ({MAX_PAGES} varoqgacha)** 🧭\n\n"
         "🔹 **1-usul: Nom bo‘yicha qidirish** 🔍\n"
         "Chatga istagan asar nomini yozing. Bot ro‘yxat chiqaradi ➡️ asarni bosing ➡️ bobni tanlang ➡️ o‘zbekcha PDF tayyor bo‘ladi! ⏳📥\n\n"
         "🔹 **2-usul: PDF fayl yuborish** 📎\n"
         f"Agar biror mashhur asar mualliflik huquqi sababli bazada yopiq bo‘lsa, uning PDF faylini ({MAX_PAGES} varoqgacha) boshqa kanaldan yuklab botga yuboring — "
         "bot uni ham 100% o‘zbek tiliga o‘girib beradi! 🔄📄\n\n"
         "✨ **Xususiyatlar:**\n"
-        "• Eski matnlar pufakcha ichidan 100% izsiz o‘chiriladi 🧹\n"
-        "• Kiyim va fon yozuvlariga tegilmaydi 👕🚫\n"
-        "• Eski matn o‘lchamiga proporsional chiroyli komiks shrift ishlatiladi 🔠",
+        "• Eski matnlar pufakcha ichidan yaxshiroq o‘chiriladi 🧹\n"
+        "• Yangi matn pufakcha ichida qoladi (chiqib ketish kamaygan)\n"
+        "• Eski matn o‘lchamiga proporsional komiks shrift ishlatiladi 🔠",
         parse_mode="Markdown",
     )
 
@@ -964,7 +978,7 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
             None,
         )
         await msg.edit_text(
-            f"✅ Versiya: MangaUz v5.5 (RAM-Safe + {MAX_PAGES} varoqgacha)\n"
+            f"✅ Versiya: MangaUz v5.6 (Yaxshilangan tozalash + joylash)\n"
             f"✅ Faol Gemini model: {active_model} -> {(resp.text or '').strip()} 🚀\n"
             f"✅ Komiks shrift: {'Yuklangan 🎨' if HAS_COMIC_FONT else 'Zaxira shrift'}"
         )
@@ -1242,7 +1256,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_text))
-    logger.info("MangaUz v5.5 ishga tushdi!")
+    logger.info("MangaUz v5.6 ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
 
 
